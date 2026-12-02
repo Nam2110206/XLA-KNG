@@ -77,7 +77,7 @@ def analyze_opencv_features(rgb_image: Image.Image, max_size: int = 320):
     img_blur = cv2.GaussianBlur(img_resized, (5, 5), 0)
     img_bgr = cv2.cvtColor(img_blur, cv2.COLOR_RGB2BGR)
 
-    # 1. Phân đoạn tách nền thông minh (GrabCut + Khử nền trắng/xám sáng)
+    # 1. Phân đoạn tách nền thông minh (GrabCut + Khử nền trắng/đen tuyệt đối)
     mask = np.zeros((new_h, new_w), np.uint8)
     bgd_model = np.zeros((1, 65), np.float64)
     fgd_model = np.zeros((1, 65), np.float64)
@@ -89,12 +89,12 @@ def analyze_opencv_features(rgb_image: Image.Image, max_size: int = 320):
     except Exception:
         mask_qua = np.ones((new_h, new_w), dtype=np.uint8) * 255
 
-    # Loại bỏ viền nền trắng tinh (thường gặp ở ảnh dataset Kaggle/studio)
     img_hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    # Khử nền trắng studio (S < 25, V > 235) và nền đen kịt (V < 12)
     white_bg = (img_hsv[:, :, 1] < 25) & (img_hsv[:, :, 2] > 235)
-    mask_qua[white_bg] = 0
+    black_bg = img_hsv[:, :, 2] < 12
+    mask_qua[white_bg | black_bg] = 0
 
-    # Làm sạch vùng tách quả bằng Morphology & giữ lại contour lớn nhất
     kernel_clean = np.ones((5, 5), np.uint8)
     mask_qua = cv2.morphologyEx(mask_qua, cv2.MORPH_CLOSE, kernel_clean)
     mask_qua = cv2.morphologyEx(mask_qua, cv2.MORPH_OPEN, kernel_clean)
@@ -110,47 +110,43 @@ def analyze_opencv_features(rgb_image: Image.Image, max_size: int = 320):
     else:
         mask_qua = np.ones((new_h, new_w), dtype=np.uint8) * 255
 
-    # Co nhẹ viền mask 2px để tránh tính nhầm bóng đổ mép quả vào vùng tối/nâu
     mask_qua_eroded = cv2.erode(mask_qua, np.ones((3, 3), np.uint8), iterations=1)
     if np.count_nonzero(mask_qua_eroded) > 100:
         mask_qua = mask_qua_eroded
 
     so_pixel_qua = max(np.count_nonzero(mask_qua), 1)
+    kenh_v = img_hsv[:, :, 2]
+    gia_tri_v = kenh_v[mask_qua > 0]
+    median_v = float(np.median(gia_tri_v)) if len(gia_tri_v) > 0 else 140.0
 
-    # 2. Nhận diện vùng đốm nâu / thâm / dập (HSV cải tiến: tách biệt vỏ cam/vàng tươi với nâu xỉn)
-    # Nâu/thâm đặc trưng bởi Hue [5..28], Saturation [45..255], và Value thấp/trung bình [15..165]
-    mask_mau = cv2.inRange(img_hsv, np.array([5, 45, 15]), np.array([28, 255, 165]))
+    # 2. Nhận diện vùng tối / sẫm màu tương đối so với độ sáng trung vị của chính quả đó
+    # Những vùng có độ sáng thấp hơn 72% độ sáng trung vị vỏ quả (hoặc V < 75) được tính là vùng tối/thâm
+    dark_thresh = max(65.0, min(median_v * 0.72, 135.0))
+    mask_vung_toi = np.zeros_like(mask_qua)
+    mask_vung_toi[(kenh_v < dark_thresh) & (mask_qua > 0)] = 255
+    mask_vung_toi = cv2.morphologyEx(mask_vung_toi, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+    # 3. Nhận diện vùng đốm nâu / thâm / dập (Đồng bộ độ sáng với ngưỡng sẫm màu để tránh lệch pha)
+    brown_v_max = int(min(150, median_v * 0.85))
+    mask_mau = cv2.inRange(img_hsv, np.array([5, 45, 15]), np.array([26, 255, max(80, brown_v_max)]))
     mask_mau = cv2.bitwise_and(mask_mau, mask_qua)
     mask_mau = cv2.morphologyEx(mask_mau, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
-    # 3. Nhận diện vùng tối bất thường (kết hợp ngưỡng cố định V < 65 và ngưỡng thích ứng)
-    kenh_v = img_hsv[:, :, 2]
-    gia_tri_v = kenh_v[mask_qua > 0]
-    if len(gia_tri_v) > 0:
-        adaptive_v = min(np.percentile(gia_tri_v, 22), 95)
-        mask_vung_toi = np.zeros_like(mask_qua)
-        mask_vung_toi[(kenh_v < adaptive_v) & (mask_qua > 0)] = 255
-        mask_vung_toi = cv2.morphologyEx(mask_vung_toi, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    else:
-        mask_vung_toi = np.zeros_like(mask_qua)
-
-    # 4. Tính các chỉ số định lượng trên bề mặt quả
+    # 4. Tính tỷ lệ phần trăm hợp lý & nhất quán giữa 2 chỉ số
     brown_ratio = round(float(np.count_nonzero(mask_mau) / so_pixel_qua * 100), 1)
     dark_ratio = round(float(np.count_nonzero(mask_vung_toi) / so_pixel_qua * 100), 1)
 
-    # Độ đồng đều màu sắc (dựa trên độ lệch chuẩn kênh Hue & Saturation trên quả)
     hue_vals = img_hsv[:, :, 0][mask_qua > 0]
     sat_vals = img_hsv[:, :, 1][mask_qua > 0]
     mean_sat = float(np.mean(sat_vals)) if len(sat_vals) > 0 else 128.0
     std_hue = float(np.std(hue_vals)) if len(hue_vals) > 0 else 15.0
 
-    # Điểm sức khỏe bề mặt tổng hợp (0 - 100)
-    penalty = (brown_ratio * 1.6) + (max(0.0, dark_ratio - 12.0) * 0.9)
+    # Tính điểm bề mặt vỏ (0 - 100)
+    penalty = (brown_ratio * 1.5) + (max(0.0, dark_ratio - 8.0) * 0.8)
     surface_score = int(np.clip(round(100 - penalty), 5, 100))
 
-    # 5. Tạo ảnh trực quan hóa: Khung viền xanh bao quả + Phủ đỏ vùng nghi ngờ hư hỏng
+    # 5. Trực quan hóa vùng tổn thương
     segmented_vis = cv2.bitwise_and(img_resized, img_resized, mask=mask_qua)
-    # Làm mờ nhẹ phần nền bị loại bỏ thay vì đen kịt để người dùng dễ đối chiếu với ảnh gốc
     faded_bg = (img_resized * 0.25).astype(np.uint8)
     inv_mask = cv2.bitwise_not(mask_qua)
     bg_part = cv2.bitwise_and(faded_bg, faded_bg, mask=inv_mask)
@@ -161,7 +157,6 @@ def analyze_opencv_features(rgb_image: Image.Image, max_size: int = 320):
     overlay[defect_mask > 0] = [235, 45, 45]
     visual_analysis = cv2.addWeighted(base_vis, 0.65, overlay, 0.35, 0)
 
-    # Vẽ đường viền xanh lá bao quanh ranh giới quả tách được
     vis_contours, _ = cv2.findContours(mask_qua, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(visual_analysis, vis_contours, -1, (46, 204, 113), 2)
 
@@ -173,8 +168,6 @@ def analyze_opencv_features(rgb_image: Image.Image, max_size: int = 320):
         "std_hue": round(std_hue, 1),
         "visual_analysis": Image.fromarray(visual_analysis),
     }
-
-
 def analyze_fruit_image(
     image: Image.Image,
     model,
