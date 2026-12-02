@@ -15,7 +15,7 @@ st.set_page_config(
 )
 
 # =========================================================
-# CSS - GIAO DIỆN HEALTHY BITES
+# CSS - GIAO DIỆN HEALTHY BITES TỐI ƯU
 # =========================================================
 st.markdown("""
 <style>
@@ -28,7 +28,7 @@ st.markdown("""
     --blush-main: #F4C3C9;
     --blush-inner: #E39AA3;
     --blush-card: #E9A6AE;
-    --blush-light: #F5C7CD;
+    --blush-light: #FFF7F8;
     --ink: #3B1D1E;
     --green-bar: #549C43;
 }
@@ -261,60 +261,118 @@ div[data-testid="stVerticalBlock"]:has(> div > .main-pink-board) {
     min-height: 36px !important;
 }
 
-.result-outer-card {
-    background-color: var(--blush-card);
+/* Thẻ kết quả thiết kế lại gọn gàng, tương phản cao */
+.res-card-box {
+    background: #FFF8F9;
+    border: 1.5px solid #E39AA3;
     border-radius: 18px;
-    padding: 14px;
-    box-sizing: border-box;
-}
-
-.result-inner-card {
-    background-color: var(--blush-light);
-    border-radius: 14px;
     padding: 18px 20px;
-    box-shadow: 0 4px 14px rgba(130, 40, 45, 0.06);
+    box-shadow: 0 8px 20px rgba(130, 40, 45, 0.08);
+    margin-bottom: 12px;
 }
 
-.res-heading {
-    font-size: 17px;
-    font-weight: 700;
-    color: #3D2325;
+.res-header-row {
     display: flex;
+    justify-content: space-between;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
     margin-bottom: 12px;
 }
 
-.metric-line {
-    padding: 10px 0;
-    border-bottom: 1px solid rgba(163, 95, 102, 0.22);
-    font-size: 14px;
-    color: #4A2C2E;
-    display: flex;
-    align-items: center;
+.status-badge-fresh {
+    background: #DCFCE7;
+    color: #166534;
+    border: 1px solid #86EFAC;
+    font-weight: 800;
+    font-size: 14.5px;
+    padding: 5px 14px;
+    border-radius: 999px;
+}
+
+.status-badge-warn {
+    background: #FEF3C7;
+    color: #92400E;
+    border: 1px solid #FCD34D;
+    font-weight: 800;
+    font-size: 14.5px;
+    padding: 5px 14px;
+    border-radius: 999px;
+}
+
+.status-badge-bad {
+    background: #FEE2E2;
+    color: #991B1B;
+    border: 1px solid #FCA5A5;
+    font-weight: 800;
+    font-size: 14.5px;
+    padding: 5px 14px;
+    border-radius: 999px;
+}
+
+.kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
     gap: 8px;
+    margin: 12px 0;
 }
 
-.metric-line b {
-    color: #261213;
-    font-weight: 700;
-}
-
-.advice-box {
-    margin-top: 12px;
-    background-color: #E6A9B0;
+.kpi-mini {
+    background: #FFFFFF;
+    border: 1px solid #F0C4CA;
     border-radius: 12px;
-    padding: 11px 13px;
-    font-size: 12.5px;
-    line-height: 1.45;
-    color: #3D2224;
+    padding: 8px 10px;
+    text-align: center;
+}
+
+.kpi-mini-label {
+    font-size: 11px;
+    color: #7A494C;
+    font-weight: 600;
+}
+
+.kpi-mini-val {
+    font-size: 18px;
+    font-weight: 800;
+    color: #A31D18;
+    margin-top: 2px;
+}
+
+.detail-row {
     display: flex;
-    align-items: flex-start;
-    gap: 8px;
+    justify-content: space-between;
+    align-items: center;
+    padding: 8px 0;
+    border-bottom: 1px dashed #E8B8BE;
+    font-size: 13.5px;
+}
+
+.detail-row:last-child {
+    border-bottom: none;
+}
+
+.note-box-preserve {
+    background: #FFF0F2;
+    border-left: 4px solid #A31D18;
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-top: 10px;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.note-box-culinary {
+    background: #F4FBF4;
+    border-left: 4px solid #4A8F3C;
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-top: 8px;
+    font-size: 13px;
+    line-height: 1.5;
 }
 
 .soft-white-card {
-    background: rgba(255, 255, 255, 0.88);
+    background: rgba(255, 255, 255, 0.9);
     border: 1px solid rgba(163, 29, 24, 0.16);
     border-radius: 16px;
     padding: 18px 20px;
@@ -557,7 +615,7 @@ def render_scanner():
     with st.container(border=True):
         st.markdown('<span class="main-pink-board"></span>', unsafe_allow_html=True)
 
-        col_left, col_right = st.columns([1, 1.12], gap="large")
+        col_left, col_right = st.columns([1, 1.15], gap="large")
 
         with col_left:
             fruit_options = [
@@ -625,7 +683,7 @@ def render_scanner():
 
                 if img_hash != st.session_state.last_img_hash:
                     image = Image.open(uploaded_file).convert("RGB")
-                    with st.spinner("Đang tách nền GrabCut & phân tích độ tươi bằng MobileNetV3..."):
+                    with st.spinner("Đang phân đoạn vật thể & đánh giá độ tươi bằng Hybrid AI..."):
                         res = run_analysis(
                             image,
                             fruit_type=st.session_state.selected_fruit,
@@ -655,52 +713,65 @@ def render_scanner():
         with col_right:
             res = st.session_state.result
             if res is not None:
-                st.markdown('<div class="result-outer-card"><div class="result-inner-card">', unsafe_allow_html=True)
-                st.markdown("### 🔍 Kết quả phân tích AI & Thị giác máy tính")
-
-                if res["is_fresh"]:
-                    st.success(f"✅ **Trạng thái:** {res['status']} (Độ tin cậy: {res['confidence']}%)")
+                if res["status"] == "Tươi":
+                    badge_cls = "status-badge-fresh"
+                    badge_icon = "✅"
+                elif res["status"] == "Cần kiểm tra":
+                    badge_cls = "status-badge-warn"
+                    badge_icon = "⚠️"
                 else:
-                    st.warning(f"⚠️ **Trạng thái:** {res['status']} (Độ tin cậy: {res['confidence']}%)")
+                    badge_cls = "status-badge-bad"
+                    badge_icon = "🚨"
 
-                st.progress(res["confidence"] / 100.0)
-
-                st.markdown(f"""
-- 🍓 **Loại quả:** {res['fruit']}
-- 🎨 **Đánh giá màu sắc:** {res['color']}
-- ✨ **Bề mặt vỏ:** {res['surface']}
-- 🟤 **Tỷ lệ vùng nâu/thâm (HSV):** {res.get('brown_ratio', 0)}%
-- 🌑 **Tỷ lệ vùng tối trên quả (V):** {res['dark_ratio']}%
-- ❄️ **Thời gian bảo quản:** {res['preservation']}
-""")
-
-                st.info(f"💡 **Khuyến nghị bảo quản:** {res['advice']}")
-
+                culinary_block = ""
                 if st.session_state.settings.get("show_culinary", True):
-                    st.success(f"🍽️ **Gợi ý chế biến:** {res['culinary']}")
+                    culinary_block = (
+                        f'<div class="note-box-culinary">'
+                        f'🍽️ <b>Gợi ý chế biến:</b> {res["culinary"]}'
+                        f'</div>'
+                    )
 
-                st.markdown('</div></div>', unsafe_allow_html=True)
+                card_html = (
+                    f'<div class="res-card-box">'
+                    f'<div class="res-header-row">'
+                    f'<span style="font-size:17px; font-weight:800; color:#3B1D1E;">🔍 Báo cáo phân tích Hybrid AI</span>'
+                    f'<span class="{badge_cls}">{badge_icon} {res["status"]}</span>'
+                    f'</div>'
+                    f'<div class="kpi-grid">'
+                    f'<div class="kpi-mini"><div class="kpi-mini-label">Chỉ số tươi tổng hợp</div><div class="kpi-mini-val">{res.get("freshness_index", res["confidence"])}/100</div></div>'
+                    f'<div class="kpi-mini"><div class="kpi-mini-label">Độ tin cậy AI</div><div class="kpi-mini-val">{res["confidence"]}%</div></div>'
+                    f'<div class="kpi-mini"><div class="kpi-mini-label">Điểm bề mặt vỏ</div><div class="kpi-mini-val">{res.get("surface_score", 80)}/100</div></div>'
+                    f'</div>'
+                    f'<div class="detail-row"><span>🍓 <b>Loại quả nhận diện:</b></span><span><b>{res["fruit"]}</b></span></div>'
+                    f'<div class="detail-row"><span>🎨 <b>Đánh giá màu sắc:</b></span><span>{res["color"]}</span></div>'
+                    f'<div class="detail-row"><span>✨ <b>Tình trạng bề mặt:</b></span><span>{res["surface"]}</span></div>'
+                    f'<div class="detail-row"><span>🟤 <b>Tỷ lệ đốm nâu/thâm (HSV):</b></span><span><b>{res.get("brown_ratio", 0)}%</b> diện tích quả</span></div>'
+                    f'<div class="detail-row"><span>🌑 <b>Tỷ lệ vùng tối (Kênh V):</b></span><span><b>{res["dark_ratio"]}%</b> diện tích quả</span></div>'
+                    f'<div class="detail-row"><span>❄️ <b>Thời gian bảo quản:</b></span><span style="color:#A31D18; font-weight:700;">{res["preservation"]}</span></div>'
+                    f'<div class="note-box-preserve">💡 <b>Khuyến nghị bảo quản:</b> {res["advice"]}</div>'
+                    f'{culinary_block}'
+                    f'</div>'
+                )
+                st.markdown(card_html, unsafe_allow_html=True)
 
                 if "visual_analysis" in res:
-                    with st.expander("🔬 Xem bản đồ phân đoạn vật thể & vùng thâm (GrabCut + OpenCV)", expanded=True):
+                    with st.expander("🔬 Xem bản đồ phân đoạn GrabCut & vùng thâm (OpenCV)", expanded=True):
                         st.image(
                             res["visual_analysis"],
-                            caption="Vùng quả đã tách nền (các đốm phủ đỏ là khu vực nghi ngờ thâm/sẫm màu)",
+                            caption="Viền xanh: Ranh giới quả tách nền | Vùng phủ đỏ: Khu vực nghi ngờ thâm/tối",
                             use_container_width=True
                         )
             else:
                 ready_html = (
-                    '<div class="result-outer-card">'
-                    '<div class="result-inner-card" style="min-height: 410px; display:flex; flex-direction:column; justify-content:center;">'
-                    '<div class="res-heading">🔍 Sẵn sàng kiểm tra độ tươi</div>'
+                    '<div class="res-card-box" style="min-height: 410px; display:flex; flex-direction:column; justify-content:center;">'
+                    '<div style="font-size:18px; font-weight:800; color:#3B1D1E; margin-bottom:10px;">🔍 Sẵn sàng kiểm tra độ tươi</div>'
                     '<p style="font-size:14px; color:#543537; line-height:1.6;">'
-                    'Tải ảnh lên hoặc chụp trực tiếp bằng camera ở khung bên trái để hệ thống đánh giá nhanh độ tươi của hoa quả.'
+                    'Tải ảnh lên hoặc chụp trực tiếp bằng camera ở khung bên trái để hệ thống đánh giá toàn diện độ tươi của hoa quả.'
                     '</p>'
-                    '<div class="metric-line"><span>🤖</span><span>Mô hình phân loại: <b>MobileNetV3-Large</b></span></div>'
-                    '<div class="metric-line"><span>✂️</span><span>Xử lý ảnh: <b>GrabCut tách nền + Phân tích phổ màu HSV</b></span></div>'
-                    '<div class="metric-line" style="border-bottom:none;"><span>⚡</span><span>Đo tỷ lệ đốm nâu, vùng tối & gợi ý bảo quản</span></div>'
-                    '<div class="advice-box"><span>📸</span><div><b>Mẹo chụp chuẩn:</b> Đặt quả ở chính giữa khung hình, đủ sáng tự nhiên để thuật toán GrabCut tách nền chính xác nhất.</div></div>'
-                    '</div>'
+                    '<div class="detail-row"><span>🤖 <b>Nhánh Deep Learning:</b></span><span>MobileNetV3-Large</span></div>'
+                    '<div class="detail-row"><span>✂️ <b>Nhánh Thị giác máy tính:</b></span><span>GrabCut + Khử nền trắng + HSV</span></div>'
+                    '<div class="detail-row"><span>📊 <b>Chỉ số đầu ra:</b></span><span>Điểm tươi tổng hợp, vùng thâm, bảo quản</span></div>'
+                    '<div class="note-box-preserve">📸 <b>Mẹo chụp chuẩn:</b> Đặt quả ở giữa khung hình, ánh sáng đều để thuật toán GrabCut tách viền chính xác nhất.</div>'
                     '</div>'
                 )
                 st.markdown(ready_html, unsafe_allow_html=True)
@@ -725,7 +796,7 @@ def render_overview():
         total = len(history)
         fresh_cnt = sum(1 for item in history if item["is_fresh"])
         fresh_rate = round((fresh_cnt / total) * 100) if total > 0 else 0
-        avg_conf = round(sum(item["confidence"] for item in history) / total) if total > 0 else 0
+        avg_idx = round(sum(item.get("freshness_index", item["confidence"]) for item in history) / total) if total > 0 else 0
         goal = st.session_state.user["weekly_goal"] if st.session_state.user else 14
 
         c1, c2, c3, c4 = st.columns(4)
@@ -734,7 +805,7 @@ def render_overview():
         with c2:
             st.markdown(f'<div class="soft-white-card"><b>Tỷ lệ đạt tươi</b><h2 style="color:#2E5A27;margin:4px 0;">{fresh_rate}%</h2><span>{fresh_cnt}/{total} mẫu đạt chuẩn</span></div>', unsafe_allow_html=True)
         with c3:
-            st.markdown(f'<div class="soft-white-card"><b>Độ tin cậy TB</b><h2 style="color:#A31D18;margin:4px 0;">{avg_conf}%</h2><span>Chỉ số mô hình AI</span></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="soft-white-card"><b>Chỉ số tươi TB</b><h2 style="color:#A31D18;margin:4px 0;">{avg_idx}/100</h2><span>Điểm Hybrid AI</span></div>', unsafe_allow_html=True)
         with c4:
             st.markdown(f'<div class="soft-white-card"><b>Mục tiêu tuần</b><h2 style="color:#A31D18;margin:4px 0;">{min(total, goal)}/{goal}</h2><span>Lượt kiểm tra</span></div>', unsafe_allow_html=True)
 
@@ -807,7 +878,7 @@ def render_history():
                 f'<img src="data:image/jpeg;base64,{item["thumb"]}" style="width:78px; height:78px; object-fit:cover; border-radius:12px; border:1px solid #E39AA3;" />'
                 f'<div style="flex:1;">'
                 f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">'
-                f'<b style="font-size:15.5px;">{item["fruit"]} · <span style="background:{badge_bg}; color:{badge_fg}; padding:2px 10px; border-radius:999px; font-size:12.5px;">{item["status"]} ({item["confidence"]}%)</span></b>'
+                f'<b style="font-size:15.5px;">{item["fruit"]} · <span style="background:{badge_bg}; color:{badge_fg}; padding:2px 10px; border-radius:999px; font-size:12.5px;">{item["status"]} (Chỉ số tươi: {item.get("freshness_index", item["confidence"])}/100)</span></b>'
                 f'<span style="font-size:12px; color:#7A494C;">{item["time"]}</span>'
                 f'</div>'
                 f'<div style="font-size:13px; margin-top:6px;">Bảo quản: <b>{item["preservation"]}</b> · Vùng nâu: <b>{item.get("brown_ratio", 0)}%</b> · Vùng tối: <b>{item["dark_ratio"]}%</b></div>'
@@ -971,3 +1042,4 @@ elif page == "TÀI KHOẢN":
     render_account()
 elif page == "CÀI ĐẶT":
     render_settings()
+
