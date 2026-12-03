@@ -63,10 +63,6 @@ def load_freshness_model(device=None):
     preprocess = get_preprocess_transform()
     return model, preprocess, device
 
-
-# =========================================================
-# MODULE XỬ LÝ ẢNH OPENCV (PHƯƠNG ÁN A - ĐỒNG BỘ NOTEBOOK TV3)
-# =========================================================
 def doc_anh(duong_dan):
     if not os.path.exists(duong_dan):
         print("Khong tim thay file anh:", duong_dan)
