@@ -25,6 +25,9 @@ FRUIT_DISPLAY_MAP = {
 }
 
 
+# =========================================================
+# PHẦN 1: MÔ HÌNH DEEP LEARNING (GIỮ NGUYÊN LOGIC BAN ĐẦU)
+# =========================================================
 def get_preprocess_transform():
     return transforms.Compose([
         transforms.Resize((224, 224)),
@@ -63,6 +66,10 @@ def load_freshness_model(device=None):
     preprocess = get_preprocess_transform()
     return model, preprocess, device
 
+
+# =========================================================
+# PHẦN 2: PIPELINE XỬ LÝ ẢNH OPENCV NÂNG CẤP (ĐƠN QUẢ & ĐA QUẢ)
+# =========================================================
 def doc_anh(duong_dan):
     if not os.path.exists(duong_dan):
         print("Khong tim thay file anh:", duong_dan)
@@ -77,130 +84,485 @@ def doc_anh(duong_dan):
 def tien_xu_ly_anh(anh, kich_thuoc=360):
     h, w = anh.shape[:2]
     ty_le = kich_thuoc / max(h, w)
-    w_moi = int(w * ty_le)
-    h_moi = int(h * ty_le)
+    w_moi = max(1, int(w * ty_le))
+    h_moi = max(1, int(h * ty_le))
     anh_resize = cv2.resize(anh, (w_moi, h_moi), interpolation=cv2.INTER_AREA)
-    anh_blur = cv2.GaussianBlur(anh_resize, (5, 5), 0)
-    return anh_blur
+    # Bilateral Filter giúp làm mịn nhiễu bề mặt vỏ nhưng vẫn giữ sắc nét biên vết thâm
+    anh_loc = cv2.bilateralFilter(anh_resize, d=7, sigmaColor=50, sigmaSpace=50)
+    return anh_loc
 
 
-def phan_doan_qua(anh):
+def _uoc_luong_khung_grabcut(anh_hsv, multi_fruit=False):
+    h, w = anh_hsv.shape[:2]
+    if multi_fruit:
+        rect_mac_dinh = (int(w * 0.05), int(h * 0.05), int(w * 0.90), int(h * 0.90))
+    else:
+        rect_mac_dinh = (int(w * 0.08), int(h * 0.08), int(w * 0.84), int(h * 0.84))
+
+    # Trái cây thường có độ bão hòa (S) nổi bật hơn nền bàn/tường
+    kenh_s = anh_hsv[:, :, 1]
+    _, thresh_s = cv2.threshold(kenh_s, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    thresh_s = cv2.morphologyEx(thresh_s, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    thresh_s = cv2.morphologyEx(thresh_s, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+
+    contours, _ = cv2.findContours(thresh_s, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return rect_mac_dinh
+
+    if not multi_fruit:
+        cnt_max = max(contours, key=cv2.contourArea)
+        area_ratio = cv2.contourArea(cnt_max) / float(h * w)
+        if area_ratio < 0.05 or area_ratio > 0.92:
+            return rect_mac_dinh
+
+        x, y, bw, bh = cv2.boundingRect(cnt_max)
+        pad_x, pad_y = int(w * 0.05), int(h * 0.05)
+        x1 = max(1, x - pad_x)
+        y1 = max(1, y - pad_y)
+        x2 = min(w - 2, x + bw + pad_x)
+        y2 = min(h - 2, y + bh + pad_y)
+    else:
+        xs1, ys1, xs2, ys2 = [], [], [], []
+        for cnt in contours:
+            area_ratio = cv2.contourArea(cnt) / float(h * w)
+            if 0.02 <= area_ratio <= 0.95:
+                x, y, bw, bh = cv2.boundingRect(cnt)
+                xs1.append(x)
+                ys1.append(y)
+                xs2.append(x + bw)
+                ys2.append(y + bh)
+
+        if not xs1:
+            return rect_mac_dinh
+
+        pad_x, pad_y = int(w * 0.04), int(h * 0.04)
+        x1 = max(1, min(xs1) - pad_x)
+        y1 = max(1, min(ys1) - pad_y)
+        x2 = min(w - 2, max(xs2) + pad_x)
+        y2 = min(h - 2, max(ys2) + pad_y)
+
+    if (x2 - x1) < w * 0.18 or (y2 - y1) < h * 0.18:
+        return rect_mac_dinh
+
+    return (x1, y1, x2 - x1, y2 - y1)
+
+
+def _loc_cum_qua_hop_le(cnt, anh_hsv, is_clean_bg):
+    """Lọc bớt vật thể nền giả (độ bão hòa quá thấp hoặc hình dạng quá rỗng/méo)."""
+    area = cv2.contourArea(cnt)
+    if area <= 0:
+        return False
+
+    hull = cv2.convexHull(cnt)
+    hull_area = cv2.contourArea(hull)
+    solidity = area / float(hull_area) if hull_area > 0 else 0.0
+    if solidity < 0.52:
+        return False
+
+    if not is_clean_bg:
+        mask_tmp = np.zeros(anh_hsv.shape[:2], dtype=np.uint8)
+        cv2.drawContours(mask_tmp, [cnt], -1, 255, thickness=cv2.FILLED)
+        sat_vals = anh_hsv[:, :, 1][mask_tmp > 0]
+        if len(sat_vals) == 0 or float(np.mean(sat_vals)) < 32.0:
+            return False
+
+    return True
+
+
+def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
+    """
+    Tách đối tượng quả khỏi nền.
+    - multi_fruit=False : Chỉ giữ 1 quả lớn nhất (nhanh, miễn nhiễm vật thể nền rìa ảnh).
+    - multi_fruit=True  : Giữ tất cả các quả đặt rời nhau (>= min_area_ratio khung hình).
+    - multi_fruit="auto": Tự nhận diện 1 hay nhiều quả, kèm lọc chống nhận nhầm nền tạp.
+    """
     h, w = anh.shape[:2]
     anh_hsv = cv2.cvtColor(anh, cv2.COLOR_BGR2HSV)
 
-    # 1. Tự nhận diện nền trắng studio / dataset để tách nền tức thì
     nen_trang = (anh_hsv[:, :, 1] < 25) & (anh_hsv[:, :, 2] > 235)
     nen_den = anh_hsv[:, :, 2] < 12
+    is_clean_bg = float(np.mean(nen_trang)) > 0.15
 
-    if np.mean(nen_trang) > 0.15:
-        mask_qua = np.where(nen_trang | nen_den, 0, 255).astype(np.uint8)
+    use_union_rect = multi_fruit is True or multi_fruit == "auto"
+
+    if is_clean_bg:
+        mask_raw = np.where(nen_trang | nen_den, 0, 255).astype(np.uint8)
     else:
-        # 2. Ảnh nền phức tạp thực tế: dùng GrabCut nhanh (3 vòng lặp)
         mask = np.zeros((h, w), np.uint8)
         bgdModel = np.zeros((1, 65), np.float64)
         fgdModel = np.zeros((1, 65), np.float64)
-        rect = (int(w * 0.08), int(h * 0.08), int(w * 0.84), int(h * 0.84))
+        rect = _uoc_luong_khung_grabcut(anh_hsv, multi_fruit=use_union_rect)
 
         try:
             cv2.grabCut(anh, mask, rect, bgdModel, fgdModel, 3, cv2.GC_INIT_WITH_RECT)
-            mask_qua = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+            mask_raw = np.where(
+                (mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0
+            ).astype(np.uint8)
         except Exception:
-            mask_qua = np.ones((h, w), dtype=np.uint8) * 255
+            mask_raw = np.ones((h, w), dtype=np.uint8) * 255
 
-        mask_qua[nen_trang | nen_den] = 0
+        mask_raw[nen_trang | nen_den] = 0
 
-    # 3. Khử nhiễu & lấp đầy toàn bộ ruột quả bên trong đường bao (chống cắt lẹm vết thối)
-    kernel = np.ones((5, 5), np.uint8)
-    mask_qua = cv2.morphologyEx(mask_qua, cv2.MORPH_CLOSE, kernel)
-    mask_qua = cv2.morphologyEx(mask_qua, cv2.MORPH_OPEN, kernel)
+    if multi_fruit is False:
+        # Chế độ đơn quả: CLOSE trước để chống cắt lẹm vết thối sát mép, rồi OPEN khử nhiễu
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        mask_raw = cv2.morphologyEx(mask_raw, cv2.MORPH_CLOSE, kernel)
+        mask_raw = cv2.morphologyEx(mask_raw, cv2.MORPH_OPEN, kernel)
 
-    contours, _ = cv2.findContours(mask_qua, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if contours:
-        cnt_lon_nhat = max(contours, key=cv2.contourArea)
-        if cv2.contourArea(cnt_lon_nhat) > (h * w * 0.05):
-            mask_qua = np.zeros_like(mask_qua)
-            cv2.drawContours(mask_qua, [cnt_lon_nhat], -1, 255, thickness=cv2.FILLED)
+        contours, _ = cv2.findContours(mask_raw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cnt_max = max(contours, key=cv2.contourArea)
+            if cv2.contourArea(cnt_max) > (h * w * 0.05):
+                mask_one = np.zeros((h, w), dtype=np.uint8)
+                cv2.drawContours(mask_one, [cnt_max], -1, 255, thickness=cv2.FILLED)
+                return [mask_one]
+        return [np.ones((h, w), dtype=np.uint8) * 255]
+
+    # Chế độ đa quả / tự động: OPEN trước để cắt cầu nối nhiễu mảnh giữa các quả, rồi CLOSE nhẹ
+    mask_raw = cv2.morphologyEx(
+        mask_raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+    mask_raw = cv2.morphologyEx(
+        mask_raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    )
+
+    contours, _ = cv2.findContours(mask_raw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return [np.ones((h, w), dtype=np.uint8) * 255]
+
+    min_area = h * w * min_area_ratio
+    candidates = []
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area >= min_area:
+            candidates.append((area, cnt))
+
+    if not candidates:
+        return [np.ones((h, w), dtype=np.uint8) * 255]
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    max_area = candidates[0][0]
+
+    valid_items = []
+    for area, cnt in candidates:
+        if multi_fruit == "auto":
+            # Trong chế độ auto, quả phụ phải đạt độ hợp lệ hình thái/màu sắc và không quá nhỏ so với quả chính
+            rel_min = 0.12 if is_clean_bg else 0.22
+            if area < max_area * rel_min:
+                continue
+            if len(valid_items) > 0 and not _loc_cum_qua_hop_le(cnt, anh_hsv, is_clean_bg):
+                continue
         else:
-            mask_qua = np.ones((h, w), dtype=np.uint8) * 255
-    else:
-        mask_qua = np.ones((h, w), dtype=np.uint8) * 255
+            if not is_clean_bg and not _loc_cum_qua_hop_le(cnt, anh_hsv, is_clean_bg):
+                continue
 
-    return mask_qua
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        valid_items.append((y, x, cnt))
+
+    if not valid_items:
+        # Dự phòng: luôn giữ lại ít nhất quả lớn nhất
+        cnt_top = candidates[0][1]
+        mask_one = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(mask_one, [cnt_top], -1, 255, thickness=cv2.FILLED)
+        return [mask_one]
+
+    # Sắp xếp tự nhiên theo hàng (trên -> dưới), trong mỗi hàng từ trái -> phải
+    row_step = max(40, h // 4)
+    valid_items.sort(key=lambda item: (item[0] // row_step, item[1]))
+
+    danh_sach_mask = []
+    for _, _, cnt in valid_items:
+        mask_i = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(mask_i, [cnt], -1, 255, thickness=cv2.FILLED)
+        danh_sach_mask.append(mask_i)
+
+    return danh_sach_mask
 
 
-def tao_mask_mau(anh, mask_qua):
+def phan_doan_qua(anh, multi_fruit="auto"):
+    """Giữ tương thích ngược: trả về mask hợp nhất của các quả tìm được."""
+    danh_sach_mask = phan_doan_nhieu_qua(anh, multi_fruit=multi_fruit)
+    mask_tong = np.zeros(anh.shape[:2], dtype=np.uint8)
+    for m in danh_sach_mask:
+        mask_tong = cv2.bitwise_or(mask_tong, m)
+    return mask_tong
+
+
+def _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua):
+    if loai_qua:
+        low = loai_qua.lower()
+        if "chuối" in low or "banana" in low:
+            return "banana"
+        if "cam" in low or "quýt" in low or "orange" in low:
+            return "oranges"
+        if "táo" in low or "apple" in low:
+            return "apples"
+
+    # Tự ước lượng nhóm quả thuần bằng hình thái + màu sắc OpenCV
+    contours, _ = cv2.findContours(mask_qua, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    aspect_ratio = 1.0
+    if contours:
+        cnt = max(contours, key=cv2.contourArea)
+        (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
+        if min(rw, rh) > 1:
+            aspect_ratio = max(rw, rh) / min(rw, rh)
+
+    h_vals = anh_hsv[:, :, 0][mask_qua > 0]
+    a_vals = anh_lab[:, :, 1][mask_qua > 0]
+    b_vals = anh_lab[:, :, 2][mask_qua > 0]
+    if len(h_vals) == 0:
+        return "apples"
+
+    h_med = float(np.median(h_vals))
+    a_ref = float(np.percentile(a_vals, 75))
+    b_ref = float(np.percentile(b_vals, 75))
+
+    if aspect_ratio >= 1.65 or (18 <= h_med <= 35 and b_ref > 155 and a_ref < 145):
+        return "banana"
+    if 8 <= h_med <= 21 and a_ref > 142 and b_ref > 155:
+        return "oranges"
+    return "apples"
+
+
+def _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm):
+    # Co nhẹ viền ngoài 2-3px để bỏ bóng rìa và viền nền dính vào quả
+    kernel_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mask_loi = cv2.erode(mask_qua, kernel_erode, iterations=1)
+    if np.count_nonzero(mask_loi) < 50:
+        mask_loi = mask_qua.copy()
+
+    # Chuối: loại trừ 10% hai đầu trục dài nhất (cuống và núm vốn sẫm màu tự nhiên)
+    if loai_qua_norm == "banana":
+        contours, _ = cv2.findContours(mask_loi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cnt = max(contours, key=cv2.contourArea)
+            rect = cv2.minAreaRect(cnt)
+            box = cv2.boxPoints(rect)
+            e1 = box[1] - box[0]
+            e2 = box[2] - box[1]
+            vec = e1 if np.linalg.norm(e1) >= np.linalg.norm(e2) else e2
+            norm = np.linalg.norm(vec)
+            if norm > 1e-5:
+                u = vec / norm
+                ys, xs = np.where(mask_loi > 0)
+                if len(xs) > 0:
+                    proj = xs * u[0] + ys * u[1]
+                    p_min, p_max = float(proj.min()), float(proj.max())
+                    margin = 0.10 * (p_max - p_min)
+                    loai_bo = (proj < p_min + margin) | (proj > p_max - margin)
+                    mask_loi[ys[loai_bo], xs[loai_bo]] = 0
+
+    return mask_loi
+
+
+def _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi):
+    # Loại bỏ điểm phản quang / chói sáng đèn khi tính mốc vỏ khỏe mạnh
+    choi_sang = (anh_hsv[:, :, 2] > 238) & (anh_hsv[:, :, 1] < 38)
+    valid_mask = (mask_loi > 0) & (~choi_sang)
+    if np.count_nonzero(valid_mask) < 30:
+        valid_mask = mask_loi > 0
+
+    if np.count_nonzero(valid_mask) == 0:
+        return None
+
+    v_ref = float(np.percentile(anh_hsv[:, :, 2][valid_mask], 75))
+    l_ref = float(np.percentile(anh_lab[:, :, 0][valid_mask], 75))
+    a_ref = float(np.percentile(anh_lab[:, :, 1][valid_mask], 75))
+    b_ref = float(np.percentile(anh_lab[:, :, 2][valid_mask], 75))
+
+    # Tự co giãn kích thước kernel theo kích thước thực của từng quả
+    _, _, bw, bh = cv2.boundingRect(mask_loi)
+    k_ref = max(1, min(bw, bh))
+    k_blur = max(15, min(51, int(k_ref * 0.35) | 1))
+    k_bh = max(9, min(25, int(k_ref * 0.18) | 1))
+
+    # Lấp vùng nền bằng độ sáng trung vị của quả để tránh loang viền nền khi làm mờ
+    L_raw = anh_lab[:, :, 0].astype(np.float32)
+    l_med = float(np.median(L_raw[valid_mask]))
+    L_filled = np.where(mask_loi > 0, L_raw, l_med).astype(np.float32)
+
+    # Chuẩn hóa độ sáng cục bộ để triệt tiêu bóng đổ 3D mượt trên bề mặt cong
+    bg_illum = cv2.GaussianBlur(L_filled, (k_blur, k_blur), 0)
+    L_norm = np.clip((L_filled / (bg_illum + 1e-5)) * 128.0, 0, 255).astype(np.float32)
+
+    # Morphological Black-Hat bắt đốm thâm cục bộ có độ tương phản rõ với vỏ xung quanh
+    kernel_bh = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bh, k_bh))
+    blackhat = cv2.morphologyEx(L_filled.astype(np.uint8), cv2.MORPH_BLACKHAT, kernel_bh)
+
+    return {
+        "v_ref": v_ref,
+        "l_ref": l_ref,
+        "a_ref": a_ref,
+        "b_ref": b_ref,
+        "L_norm": L_norm,
+        "blackhat": blackhat,
+        "choi_sang": choi_sang,
+    }
+
+
+def tao_mask_mau(anh, mask_qua, loai_qua=None):
     anh_hsv = cv2.cvtColor(anh, cv2.COLOR_BGR2HSV)
     anh_lab = cv2.cvtColor(anh, cv2.COLOR_BGR2LAB)
 
-    v_valid = anh_hsv[:, :, 2][mask_qua > 0]
-    l_valid = anh_lab[:, :, 0][mask_qua > 0]
-    a_valid = anh_lab[:, :, 1][mask_qua > 0]
-
-    if len(v_valid) == 0:
+    loai_qua_norm = _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua)
+    mask_loi = _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm)
+    stats = _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi)
+    if stats is None:
         return np.zeros_like(mask_qua)
-
-    # Tham chiếu vùng vỏ khỏe mạnh nhất của chính quả đó (phân vị 75%)
-    v_ref = float(np.percentile(v_valid, 75))
-    l_ref = float(np.percentile(l_valid, 75))
-    a_ref = float(np.percentile(a_valid, 75))
 
     H = anh_hsv[:, :, 0].astype(np.float32)
     S = anh_hsv[:, :, 1].astype(np.float32)
     V = anh_hsv[:, :, 2].astype(np.float32)
     L = anh_lab[:, :, 0].astype(np.float32)
     A = anh_lab[:, :, 1].astype(np.float32)
+    B = anh_lab[:, :, 2].astype(np.float32)
 
-    if a_ref > 145:
-        # Nhóm quả vỏ đỏ / cam (táo đỏ, cam): vết thối nâu làm giảm sắc tố đỏ A và giảm sáng V, L
+    v_ref, l_ref, a_ref, b_ref = stats["v_ref"], stats["l_ref"], stats["a_ref"], stats["b_ref"]
+    L_norm = stats["L_norm"]
+    blackhat = stats["blackhat"]
+    delta_ab = np.sqrt((A - a_ref) ** 2 + (B - b_ref) ** 2)
+
+    if loai_qua_norm == "banana":
         mask_mau = (
-            (mask_qua > 0) &
-            (V < v_ref * 0.88) &
-            (L < l_ref * 0.92) &
-            (H >= 11) & (H <= 32) &
-            (A < a_ref - 6)
-        )
-    else:
-        # Nhóm quả vỏ vàng / xanh (chuối, táo xanh): vết thối nâu làm giảm mạnh độ sáng trong dải nâu
-        mask_mau = (
-            (mask_qua > 0) &
+            (mask_loi > 0) &
+            ((L_norm < 108) | (blackhat > 22)) &
             (V < v_ref * 0.78) &
-            (L < l_ref * 0.84) &
-            (H >= 5) & (H <= 26) &
+            (H >= 4) & (H <= 26) &
             (S >= 35)
         )
+        close_size = 5
+    elif loai_qua_norm == "oranges" or a_ref > 145:
+        mask_mau = (
+            (mask_loi > 0) &
+            ((L_norm < 114) | (blackhat > 18)) &
+            (V < v_ref * 0.86) &
+            (L < l_ref * 0.92) &
+            (H >= 8) & (H <= 32) &
+            ((A < a_ref - 6) | (delta_ab > 20))
+        )
+        close_size = 9
+    else:
+        mask_mau = (
+            (mask_loi > 0) &
+            ((L_norm < 112) | (blackhat > 18)) &
+            (V < v_ref * 0.80) &
+            (L < l_ref * 0.86) &
+            (H >= 5) & (H <= 28) &
+            (S >= 35)
+        )
+        close_size = 9
 
     mask_mau = mask_mau.astype(np.uint8) * 255
-    mask_mau = cv2.morphologyEx(mask_mau, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8))
-    mask_mau = cv2.morphologyEx(mask_mau, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask_mau = cv2.morphologyEx(
+        mask_mau, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_size, close_size))
+    )
+    mask_mau = cv2.morphologyEx(
+        mask_mau, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    )
     return mask_mau
 
 
-def tao_mask_vung_toi(anh, mask_qua):
+def tao_mask_moc(anh, mask_qua, loai_qua=None):
+    """Phát hiện nấm mốc trắng phấn / mốc xanh lục (đặc trưng hư hỏng của cam/quýt)."""
     anh_hsv = cv2.cvtColor(anh, cv2.COLOR_BGR2HSV)
     anh_lab = cv2.cvtColor(anh, cv2.COLOR_BGR2LAB)
 
-    kenh_v = anh_hsv[:, :, 2].astype(np.float32)
-    kenh_l = anh_lab[:, :, 0].astype(np.float32)
-
-    gia_tri_v = kenh_v[mask_qua > 0]
-    gia_tri_l = kenh_l[mask_qua > 0]
-
-    if len(gia_tri_v) == 0:
+    loai_qua_norm = _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua)
+    if loai_qua_norm != "oranges":
         return np.zeros_like(mask_qua)
 
-    # Tham chiếu độ sáng vùng vỏ khỏe mạnh nhất (phân vị 75%)
-    v_ref = float(np.percentile(gia_tri_v, 75))
-    l_ref = float(np.percentile(gia_tri_l, 75))
+    mask_loi = _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm)
+    stats = _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi)
+    if stats is None:
+        return np.zeros_like(mask_qua)
 
-    # Bắt cả vùng thâm nâu bị sẫm màu tương đối lẫn vùng hoại tử đen kịt (V < 95)
-    mask_vung_toi = (
-        (mask_qua > 0) &
-        (((kenh_v < v_ref * 0.84) & (kenh_l < l_ref * 0.88)) | (kenh_v < 95))
-    ).astype(np.uint8) * 255
+    H = anh_hsv[:, :, 0].astype(np.float32)
+    S = anh_hsv[:, :, 1].astype(np.float32)
+    V = anh_hsv[:, :, 2].astype(np.float32)
+    L = anh_lab[:, :, 0].astype(np.float32)
+    choi_sang = stats["choi_sang"]
 
-    mask_vung_toi = cv2.morphologyEx(mask_vung_toi, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
-    mask_vung_toi = cv2.morphologyEx(mask_vung_toi, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    moc_trang = (
+        (mask_loi > 0) & (~choi_sang) &
+        (S < 68) & (L >= 115) & (V < 238)
+    )
+    moc_xanh = (
+        (mask_loi > 0) &
+        (H >= 35) & (H <= 88) & (S >= 28) & (V >= 55)
+    )
+
+    mask_moc = (moc_trang | moc_xanh).astype(np.uint8) * 255
+    mask_moc = cv2.morphologyEx(
+        mask_moc, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    )
+    mask_moc = cv2.morphologyEx(
+        mask_moc, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+    return mask_moc
+
+
+def tao_mask_vung_toi(anh, mask_qua, loai_qua=None):
+    anh_hsv = cv2.cvtColor(anh, cv2.COLOR_BGR2HSV)
+    anh_lab = cv2.cvtColor(anh, cv2.COLOR_BGR2LAB)
+
+    loai_qua_norm = _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua)
+    mask_loi = _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm)
+    stats = _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi)
+    if stats is None:
+        return np.zeros_like(mask_qua)
+
+    kenh_v = anh_hsv[:, :, 2].astype(np.float32)
+    kenh_l = anh_lab[:, :, 0].astype(np.float32)
+    v_ref, l_ref = stats["v_ref"], stats["l_ref"]
+    L_norm = stats["L_norm"]
+    blackhat = stats["blackhat"]
+
+    toi_cuc_bo = (
+        ((L_norm < 104) | (blackhat > 24)) &
+        (kenh_v < v_ref * 0.80) &
+        (kenh_l < l_ref * 0.85)
+    )
+    hoai_tu_den = (kenh_v < 72) & (L_norm < 115)
+
+    mask_vung_toi = ((mask_loi > 0) & (toi_cuc_bo | hoai_tu_den)).astype(np.uint8) * 255
+
+    close_size = 5 if loai_qua_norm == "banana" else 9
+    mask_vung_toi = cv2.morphologyEx(
+        mask_vung_toi, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_size, close_size))
+    )
+    mask_vung_toi = cv2.morphologyEx(
+        mask_vung_toi, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    )
     return mask_vung_toi
+
+
+def phan_tich_contour_vung_hong(defect_mask, mask_qua, min_area_pct=0.15):
+    """Tách từng cụm vết hỏng bằng Contour, lọc nhiễu hạt và đo vết lớn nhất."""
+    tong_pixel_qua = max(1, np.count_nonzero(mask_qua))
+    contours, _ = cv2.findContours(defect_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    valid_contours = []
+    areas_pct = []
+    clean_mask = np.zeros_like(defect_mask)
+
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        area_pct = (area / tong_pixel_qua) * 100.0
+        if area_pct >= min_area_pct:
+            valid_contours.append((area_pct, cnt))
+            areas_pct.append(area_pct)
+            cv2.drawContours(clean_mask, [cnt], -1, 255, thickness=cv2.FILLED)
+
+    valid_contours.sort(key=lambda x: x[0], reverse=True)
+    sorted_contours = [item[1] for item in valid_contours]
+
+    return {
+        "clean_mask": clean_mask,
+        "contours": sorted_contours,
+        "num_defects": len(sorted_contours),
+        "total_defect_ratio": round(float(sum(areas_pct)), 1),
+        "max_defect_ratio": round(float(max(areas_pct)), 1) if areas_pct else 0.0,
+    }
 
 
 def tinh_ty_le_mask(mask, mask_qua):
@@ -210,18 +572,24 @@ def tinh_ty_le_mask(mask, mask_qua):
     return round(float(np.count_nonzero(mask) / so_pixel_qua * 100), 1)
 
 
-def xu_ly_anh_opencv(duong_dan):
+def xu_ly_anh_opencv(duong_dan, loai_qua=None, multi_fruit="auto"):
     anh_goc = doc_anh(duong_dan)
     if anh_goc is None:
         return None
 
-    anh_xu_ly = tien_xu_ly_anh(anh_goc)
-    mask_qua = phan_doan_qua(anh_xu_ly)
-    mask_mau = tao_mask_mau(anh_xu_ly, mask_qua)
-    mask_vung_toi = tao_mask_vung_toi(anh_xu_ly, mask_qua)
+    kich_thuoc = 360 if multi_fruit is False else 440
+    anh_xu_ly = tien_xu_ly_anh(anh_goc, kich_thuoc=kich_thuoc)
+    mask_qua = phan_doan_qua(anh_xu_ly, multi_fruit=multi_fruit)
+    mask_mau = tao_mask_mau(anh_xu_ly, mask_qua, loai_qua=loai_qua)
+    mask_vung_toi = tao_mask_vung_toi(anh_xu_ly, mask_qua, loai_qua=loai_qua)
+    mask_moc = tao_mask_moc(anh_xu_ly, mask_qua, loai_qua=loai_qua)
+
+    defect_raw = cv2.bitwise_or(cv2.bitwise_or(mask_mau, mask_vung_toi), mask_moc)
+    contour_info = phan_tich_contour_vung_hong(defect_raw, mask_qua)
 
     ty_le_mau = tinh_ty_le_mask(mask_mau, mask_qua)
     ty_le_vung_toi = tinh_ty_le_mask(mask_vung_toi, mask_qua)
+    ty_le_moc = tinh_ty_le_mask(mask_moc, mask_qua)
 
     return {
         "anh_goc": anh_goc,
@@ -229,77 +597,223 @@ def xu_ly_anh_opencv(duong_dan):
         "mask_qua": mask_qua,
         "mask_mau": mask_mau,
         "mask_vung_toi": mask_vung_toi,
+        "mask_moc": mask_moc,
+        "mask_vung_hong": contour_info["clean_mask"],
+        "contours_hong": contour_info["contours"],
+        "so_vet_hong": contour_info["num_defects"],
+        "ty_le_vet_lon_nhat": contour_info["max_defect_ratio"],
         "ty_le_mau": ty_le_mau,
         "ty_le_vung_toi": ty_le_vung_toi,
+        "ty_le_moc": ty_le_moc,
     }
 
 
-def analyze_opencv_features(rgb_image: Image.Image, max_size: int = 360):
+def analyze_opencv_features(
+    rgb_image: Image.Image,
+    max_size: int = None,
+    fruit_hint: str = None,
+    multi_fruit="auto"
+):
+    """
+    Phân tích định lượng bề mặt bằng OpenCV (tích hợp đơn quả & đa quả).
+    - multi_fruit="auto" (mặc định): 1 quả -> trực quan đánh số từng vết #1..#5;
+      từ 2 quả trở lên -> chấm từng ROI độc lập, đánh số Q1, Q2... và lấy điểm an toàn theo quả tệ nhất.
+    - multi_fruit=False: Ép chạy đơn quả (360px, nhanh).
+    - multi_fruit=True : Ép chạy đa quả (480px).
+    """
+    if max_size is None:
+        max_size = 360 if multi_fruit is False else 440
+
     img_rgb = np.array(rgb_image)
     img_bgr_raw = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
 
-    # Thực thi pipeline Phương án A đồng bộ với notebook nhóm
     anh_xu_ly = tien_xu_ly_anh(img_bgr_raw, kich_thuoc=max_size)
-    mask_qua = phan_doan_qua(anh_xu_ly)
-    mask_mau = tao_mask_mau(anh_xu_ly, mask_qua)
-    mask_vung_toi = tao_mask_vung_toi(anh_xu_ly, mask_qua)
+    h, w = anh_xu_ly.shape[:2]
+    danh_sach_mask = phan_doan_nhieu_qua(anh_xu_ly, multi_fruit=multi_fruit)
 
-    brown_ratio = tinh_ty_le_mask(mask_mau, mask_qua)
-    dark_ratio = tinh_ty_le_mask(mask_vung_toi, mask_qua)
+    mask_tong = np.zeros((h, w), dtype=np.uint8)
+    defect_tong = np.zeros((h, w), dtype=np.uint8)
+    per_fruit = []
+    all_defect_contours = []
+
+    for idx, mask_i in enumerate(danh_sach_mask, start=1):
+        mask_tong = cv2.bitwise_or(mask_tong, mask_i)
+        x, y, bw, bh = cv2.boundingRect(mask_i)
+
+        pad = 12
+        x1, y1 = max(0, x - pad), max(0, y - pad)
+        x2, y2 = min(w, x + bw + pad), min(h, y + bh + pad)
+        anh_roi = anh_xu_ly[y1:y2, x1:x2]
+        mask_roi = mask_i[y1:y2, x1:x2]
+
+        mask_mau = tao_mask_mau(anh_roi, mask_roi, loai_qua=fruit_hint)
+        mask_vung_toi = tao_mask_vung_toi(anh_roi, mask_roi, loai_qua=fruit_hint)
+        mask_moc = tao_mask_moc(anh_roi, mask_roi, loai_qua=fruit_hint)
+
+        defect_raw = cv2.bitwise_or(cv2.bitwise_or(mask_mau, mask_vung_toi), mask_moc)
+        contour_info = phan_tich_contour_vung_hong(defect_raw, mask_roi)
+        defect_clean = contour_info["clean_mask"]
+
+        defect_tong[y1:y2, x1:x2] = cv2.bitwise_or(defect_tong[y1:y2, x1:x2], defect_clean)
+        offset = np.array([[[x1, y1]]], dtype=np.int32)
+        shifted_contours = [cnt + offset for cnt in contour_info["contours"]]
+        all_defect_contours.extend(shifted_contours)
+
+        brown_r = tinh_ty_le_mask(cv2.bitwise_and(mask_mau, defect_clean), mask_roi)
+        dark_r = tinh_ty_le_mask(cv2.bitwise_and(mask_vung_toi, defect_clean), mask_roi)
+        mold_r = tinh_ty_le_mask(cv2.bitwise_and(mask_moc, defect_clean), mask_roi)
+        total_r = contour_info["total_defect_ratio"]
+        max_r = contour_info["max_defect_ratio"]
+        n_def = contour_info["num_defects"]
+
+        # Phạt nặng vết dập tập trung lớn và nấm mốc hơn các đốm nhỏ rải rác
+        penalty = (total_r * 1.4) + (max_r * 2.2) + (mold_r * 2.5)
+        score_i = int(np.clip(round(100 - penalty), 5, 100))
+
+        if score_i >= 75:
+            status_cv = "Tươi"
+        elif score_i >= 50:
+            status_cv = "Cần kiểm tra"
+        else:
+            status_cv = "Kém tươi"
+
+        per_fruit.append({
+            "fruit_id": idx,
+            "bbox": (x, y, bw, bh),
+            "surface_score": score_i,
+            "status_cv": status_cv,
+            "brown_ratio": brown_r,
+            "dark_ratio": dark_r,
+            "mold_ratio": mold_r,
+            "total_defect_ratio": total_r,
+            "max_defect_ratio": max_r,
+            "num_defects": n_def,
+        })
+
+    # Nguyên tắc an toàn (Worst-case): quả tệ nhất đại diện để không che giấu quả hỏng
+    worst = min(per_fruit, key=lambda item: item["surface_score"])
+    total_defects_all = sum(item["num_defects"] for item in per_fruit)
 
     img_hsv = cv2.cvtColor(anh_xu_ly, cv2.COLOR_BGR2HSV)
-    hue_vals = img_hsv[:, :, 0][mask_qua > 0]
-    sat_vals = img_hsv[:, :, 1][mask_qua > 0]
+    hue_vals = img_hsv[:, :, 0][mask_tong > 0]
+    sat_vals = img_hsv[:, :, 1][mask_tong > 0]
     mean_sat = float(np.mean(sat_vals)) if len(sat_vals) > 0 else 128.0
     std_hue = float(np.std(hue_vals)) if len(hue_vals) > 0 else 15.0
 
-    # Tính điểm bề mặt vỏ (0 - 100) phản ánh chính xác mức độ tổn thương
-    penalty = (brown_ratio * 1.8) + (max(0.0, dark_ratio - 5.0) * 0.6)
-    surface_score = int(np.clip(round(100 - penalty), 5, 100))
-
     # Trực quan hóa vùng tổn thương & đường bao quả
     img_vis_rgb = cv2.cvtColor(anh_xu_ly, cv2.COLOR_BGR2RGB)
-    segmented_vis = cv2.bitwise_and(img_vis_rgb, img_vis_rgb, mask=mask_qua)
+    segmented_vis = cv2.bitwise_and(img_vis_rgb, img_vis_rgb, mask=mask_tong)
     faded_bg = (img_vis_rgb * 0.25).astype(np.uint8)
-    inv_mask = cv2.bitwise_not(mask_qua)
-    bg_part = cv2.bitwise_and(faded_bg, faded_bg, mask=inv_mask)
+    bg_part = cv2.bitwise_and(faded_bg, faded_bg, mask=cv2.bitwise_not(mask_tong))
     base_vis = cv2.add(segmented_vis, bg_part)
 
-    defect_mask = cv2.bitwise_or(mask_mau, mask_vung_toi)
     overlay = base_vis.copy()
-    overlay[defect_mask > 0] = [235, 35, 35]
+    overlay[defect_tong > 0] = [235, 35, 35]
     visual_analysis = cv2.addWeighted(base_vis, 0.58, overlay, 0.42, 0)
 
-    vis_contours, _ = cv2.findContours(mask_qua, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cv2.drawContours(visual_analysis, vis_contours, -1, (46, 204, 113), 2)
+    # Vẽ đường bao vàng quanh từng cụm vết hỏng
+    cv2.drawContours(visual_analysis, all_defect_contours, -1, (255, 215, 0), 1)
+
+    if len(per_fruit) == 1:
+        # Chế độ 1 quả: vẽ viền xanh lá quanh quả và đánh số tối đa 5 vết hỏng lớn nhất (#1..#5)
+        cnts_one, _ = cv2.findContours(danh_sach_mask[0], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(visual_analysis, cnts_one, -1, (46, 204, 113), 2)
+
+        for idx, cnt in enumerate(all_defect_contours[:5], start=1):
+            M = cv2.moments(cnt)
+            if M["m00"] > 0:
+                cx = int(M["m10"] / M["m00"])
+                cy = int(M["m01"] / M["m00"])
+                cv2.putText(
+                    visual_analysis,
+                    f"#{idx}",
+                    (max(4, cx - 8), max(14, cy + 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42,
+                    (255, 255, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+    else:
+        # Chế độ nhiều quả: viền đổi màu theo trạng thái từng quả & gắn nhãn Q1, Q2...
+        for mask_i, info in zip(danh_sach_mask, per_fruit):
+            score_i = info["surface_score"]
+            if score_i >= 75:
+                border_color = (46, 204, 113)
+            elif score_i >= 50:
+                border_color = (243, 156, 18)
+            else:
+                border_color = (231, 76, 60)
+
+            cnts_i, _ = cv2.findContours(mask_i, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(visual_analysis, cnts_i, -1, border_color, 2)
+
+            x, y, bw, bh = info["bbox"]
+            label = f"Q{info['fruit_id']}: {score_i}"
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            lx = max(2, min(w - tw - 6, x + 2))
+            ly = max(th + 6, y + th + 4)
+
+            cv2.rectangle(visual_analysis, (lx - 2, ly - th - 4), (lx + tw + 3, ly + 3), (20, 20, 20), -1)
+            cv2.putText(
+                visual_analysis,
+                label,
+                (lx, ly),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                border_color,
+                1,
+                cv2.LINE_AA,
+            )
 
     return {
-        "brown_ratio": brown_ratio,
-        "dark_ratio": dark_ratio,
-        "surface_score": surface_score,
+        "brown_ratio": worst["brown_ratio"],
+        "dark_ratio": worst["dark_ratio"],
+        "mold_ratio": worst["mold_ratio"],
+        "total_defect_ratio": worst["total_defect_ratio"],
+        "max_defect_ratio": worst["max_defect_ratio"],
+        "num_defects": total_defects_all,
+        "surface_score": worst["surface_score"],
         "mean_sat": round(mean_sat, 1),
         "std_hue": round(std_hue, 1),
+        "fruit_count": len(per_fruit),
+        "per_fruit": per_fruit,
         "visual_analysis": Image.fromarray(visual_analysis),
     }
 
 
+# =========================================================
+# PHẦN 3: PHÂN TÍCH TỔNG HỢP (GIỮ NGUYÊN LOGIC AI BAN ĐẦU)
+# =========================================================
 def analyze_fruit_image(
     image: Image.Image,
     model,
     preprocess,
     device,
     fruit_type: str = "Tự động nhận diện",
-    strict: bool = False
+    strict: bool = False,
+    multi_fruit="auto"
 ):
     rgb_image = image.convert("RGB")
 
-    # 1. Phân tích định lượng bằng OpenCV (Phương án A: LAB + HSV tương đối)
-    cv_stats = analyze_opencv_features(rgb_image)
+    # 1. Phân tích định lượng bằng OpenCV nâng cấp (hỗ trợ đơn quả & đa quả)
+    fruit_hint = None if fruit_type == "Tự động nhận diện" else fruit_type
+    cv_stats = analyze_opencv_features(
+        rgb_image,
+        fruit_hint=fruit_hint,
+        multi_fruit=multi_fruit
+    )
     brown_ratio = cv_stats["brown_ratio"]
     dark_ratio = cv_stats["dark_ratio"]
+    mold_ratio = cv_stats["mold_ratio"]
+    total_defect_ratio = cv_stats["total_defect_ratio"]
+    max_defect_ratio = cv_stats["max_defect_ratio"]
+    num_defects = cv_stats["num_defects"]
     surface_score = cv_stats["surface_score"]
+    fruit_count = cv_stats["fruit_count"]
+    per_fruit = cv_stats["per_fruit"]
 
-    # 2. Suy luận Deep Learning (MobileNetV3)
+    # 2. Suy luận Deep Learning (MobileNetV3 - giữ nguyên logic ban đầu)
     input_tensor = preprocess(rgb_image).unsqueeze(0).to(device)
     with torch.no_grad():
         outputs = model(input_tensor)
@@ -342,57 +856,49 @@ def analyze_fruit_image(
     else:
         surface_eval = f"Nhiều vùng thâm/dập nát ({surface_score}/100 điểm)"
 
-    # Phân tầng quyết định cuối cùng
+    base_result = {
+        "raw_label": raw_label,
+        "fruit": detected_fruit,
+        "confidence": confidence,
+        "freshness_index": freshness_index,
+        "surface_score": surface_score,
+        "color": color_eval,
+        "surface": surface_eval,
+        "brown_ratio": brown_ratio,
+        "dark_ratio": dark_ratio,
+        "mold_ratio": mold_ratio,
+        "total_defect_ratio": total_defect_ratio,
+        "max_defect_ratio": max_defect_ratio,
+        "num_defects": num_defects,
+        "fruit_count": fruit_count,
+        "per_fruit": per_fruit,
+        "visual_analysis": cv_stats["visual_analysis"],
+    }
+
+    # Phân tầng quyết định cuối cùng (giữ nguyên logic ban đầu)
     if is_fresh_pred and confidence >= conf_threshold and brown_ratio < brown_limit:
         return {
-            "raw_label": raw_label,
-            "fruit": detected_fruit,
+            **base_result,
             "status": "Tươi",
             "is_fresh": True,
-            "confidence": confidence,
-            "freshness_index": freshness_index,
-            "surface_score": surface_score,
-            "color": color_eval,
-            "surface": surface_eval,
-            "brown_ratio": brown_ratio,
-            "dark_ratio": dark_ratio,
-            "visual_analysis": cv_stats["visual_analysis"],
             "preservation": "5 - 7 ngày (Ngăn mát 2°C – 4°C)",
             "advice": "Hoa quả đạt độ tươi chuẩn, vỏ căng và tỷ lệ vùng sẫm màu thấp. Nên bảo quản trong ngăn mát hoặc nơi thoáng khí để duy trì độ giòn ngọt.",
             "culinary": "Thưởng thức tươi trực tiếp, làm salad trái cây hoặc ép lạnh để giữ tối đa vitamin."
         }
     elif is_fresh_pred or (freshness_index >= 48 and rotten_prob < 75):
         return {
-            "raw_label": raw_label,
-            "fruit": detected_fruit,
+            **base_result,
             "status": "Cần kiểm tra",
             "is_fresh": False,
-            "confidence": confidence,
-            "freshness_index": freshness_index,
-            "surface_score": surface_score,
-            "color": color_eval,
-            "surface": surface_eval,
-            "brown_ratio": brown_ratio,
-            "dark_ratio": dark_ratio,
-            "visual_analysis": cv_stats["visual_analysis"],
             "preservation": "1 - 3 ngày (Ưu tiên dùng sớm)",
             "advice": f"Phát hiện {brown_ratio}% diện tích vỏ sẫm màu hoặc độ chín đã cao. Hãy kiểm tra độ đàn hồi bằng tay và ưu tiên sử dụng trong 1–2 ngày tới.",
             "culinary": "Rất thích hợp để xay sinh tố, làm sữa chua dầm, sinh tố yến mạch hoặc nướng bánh."
         }
     else:
         return {
-            "raw_label": raw_label,
-            "fruit": detected_fruit,
+            **base_result,
             "status": "Kém tươi",
             "is_fresh": False,
-            "confidence": confidence,
-            "freshness_index": freshness_index,
-            "surface_score": surface_score,
-            "color": color_eval,
-            "surface": surface_eval,
-            "brown_ratio": brown_ratio,
-            "dark_ratio": dark_ratio,
-            "visual_analysis": cv_stats["visual_analysis"],
             "preservation": "Dùng ngay / Loại bỏ phần hỏng",
             "advice": "Hệ thống phát hiện dấu hiệu hư hỏng hoặc thâm nhũn rõ rệt. Cần cắt bỏ hoàn toàn vùng biến màu và kiểm tra mùi trước khi chế biến.",
             "culinary": "Chỉ tận dụng phần thịt quả còn săn chắc để sên mứt, nấu sốt hoặc ủ phân hữu cơ nếu đã hỏng nặng."
