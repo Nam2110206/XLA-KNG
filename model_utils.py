@@ -836,7 +836,7 @@ def analyze_fruit_image(
 
     # Điểm Độ Tươi Tổng Hợp (70% Deep Learning + 30% OpenCV Surface Score)
     ai_fresh_score = fresh_prob if is_fresh_pred else max(0.0, 100.0 - rotten_prob)
-    freshness_index = int(round(0.7 * ai_fresh_score + 0.3 * surface_score))
+    freshness_index = int(round(0.5 * ai_fresh_score + 0.5 * surface_score))
 
     conf_threshold = 85 if strict else 65
     brown_limit = 14.0 if strict else 22.0
