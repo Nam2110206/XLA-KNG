@@ -541,7 +541,7 @@ def image_to_base64(img: Image.Image) -> str:
     thumb.save(buf, format="JPEG", quality=80)
     return base64.b64encode(buf.getvalue()).decode()
     
-ddef convert_batch_to_excel(df_results: pd.DataFrame, thumbnails: list = None) -> bytes:
+def convert_batch_to_excel(df_results: pd.DataFrame, thumbnails: list = None) -> bytes:
     """Chuyển DataFrame kết quả sang Excel (.xlsx) và nhúng trực tiếp ảnh vào từng dòng."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
