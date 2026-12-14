@@ -655,22 +655,167 @@ def render_scanner():
     with st.container(border=True):
         st.markdown('<span class="main-pink-board"></span>', unsafe_allow_html=True)
 
+        # Chọn loại hoa quả áp dụng chung cho mẫu đơn hoặc cả lô ảnh
+        fruit_options = [
+            "Tự động nhận diện",
+            "🍎 Táo",
+            "🍌 Chuối",
+            "🍓 Dâu tây",
+            "🍊 Cam / Quýt",
+            "🥭 Xoài",
+            "🥑 Bơ"
+        ]
+        default_idx = (
+            fruit_options.index(st.session_state.selected_fruit)
+            if st.session_state.selected_fruit in fruit_options else 0
+        )
+
+        # Thanh chọn chế độ 3 nút: Đơn ảnh / Camera / Hàng loạt
+        m1, m2, m3 = st.columns(3, gap="small")
+        with m1:
+            t1 = "primary" if st.session_state.input_mode == "upload" else "secondary"
+            if st.button("📁 Tải 1 ảnh", key="mode_upload", type=t1, use_container_width=True):
+                st.session_state.input_mode = "upload"
+                st.rerun()
+        with m2:
+            t2 = "primary" if st.session_state.input_mode == "camera" else "secondary"
+            if st.button("📸 Chụp ảnh", key="mode_cam", type=t2, use_container_width=True):
+                st.session_state.input_mode = "camera"
+                st.rerun()
+        with m3:
+            t3 = "primary" if st.session_state.input_mode == "batch" else "secondary"
+            if st.button("📦 Chạy hàng loạt (Excel)", key="mode_batch", type=t3, use_container_width=True):
+                st.session_state.input_mode = "batch"
+                st.rerun()
+
+        st.write("")
+
+        # =========================================================
+        # CHẾ ĐỘ CHẠY HÀNG LOẠT NHIỀU ẢNH & XUẤT EXCEL
+        # =========================================================
+        if st.session_state.input_mode == "batch":
+            c_opt, c_up = st.columns([1, 1.6], gap="medium")
+            with c_opt:
+                chosen_fruit = st.selectbox(
+                    "Loại quả mặc định cho lô ảnh",
+                    fruit_options,
+                    index=default_idx,
+                )
+                st.session_state.selected_fruit = chosen_fruit
+                st.info("💡 Có thể chọn cùng lúc hàng chục ảnh (JPG, PNG). Hệ thống sẽ phân tích tuần tự và xuất bảng Excel 2 sheet.")
+
+            with c_up:
+                batch_files = st.file_uploader(
+                    "Chọn nhiều ảnh hoa quả cùng lúc",
+                    type=["jpg", "jpeg", "png"],
+                    accept_multiple_files=True,
+                )
+
+            if batch_files:
+                if st.button(f"🚀 Bắt đầu phân tích {len(batch_files)} ảnh", type="primary", use_container_width=True):
+                    progress_bar = st.progress(0, text="Đang khởi tạo mô hình AI...")
+                    batch_rows = []
+                    total_files = len(batch_files)
+
+                    for idx, f in enumerate(batch_files, start=1):
+                        progress_bar.progress(
+                            idx / total_files,
+                            text=f"Đang xử lý ({idx}/{total_files}): {f.name}"
+                        )
+                        try:
+                            img = Image.open(f).convert("RGB")
+                            res = run_analysis(
+                                img,
+                                fruit_type=st.session_state.selected_fruit,
+                                strict=st.session_state.settings["strict_mode"]
+                            )
+
+                            batch_rows.append({
+                                "STT": idx,
+                                "Tên file ảnh": f.name,
+                                "Loại quả nhận diện": res["fruit"],
+                                "Số quả trong ảnh": res.get("fruit_count", 1),
+                                "Trạng thái": res["status"],
+                                "Chỉ số tươi (/100)": res.get("freshness_index", res["confidence"]),
+                                "Độ tin cậy AI (%)": res["confidence"],
+                                "Điểm bề mặt (/100)": res.get("surface_score", 80),
+                                "Tỷ lệ đốm nâu (%)": res.get("brown_ratio", 0.0),
+                                "Tỷ lệ vùng tối (%)": res.get("dark_ratio", 0.0),
+                                "Tỷ lệ nấm mốc (%)": res.get("mold_ratio", 0.0),
+                                "Số vết hỏng": res.get("num_defects", 0),
+                                "Thời gian bảo quản": res["preservation"],
+                                "Khuyến nghị": res["advice"],
+                                "Gợi ý chế biến": res["culinary"],
+                            })
+
+                            if st.session_state.settings["auto_save"]:
+                                history_item = {k: v for k, v in res.items() if k != "visual_analysis"}
+                                st.session_state.history.insert(0, {
+                                    "time": datetime.now().strftime("%H:%M · %d/%m/%Y"),
+                                    "thumb": image_to_base64(img),
+                                    **history_item
+                                })
+                        except Exception as e:
+                            batch_rows.append({
+                                "STT": idx,
+                                "Tên file ảnh": f.name,
+                                "Loại quả nhận diện": "Lỗi đọc ảnh",
+                                "Số quả trong ảnh": 0,
+                                "Trạng thái": "Lỗi",
+                                "Chỉ số tươi (/100)": 0,
+                                "Độ tin cậy AI (%)": 0,
+                                "Điểm bề mặt (/100)": 0,
+                                "Tỷ lệ đốm nâu (%)": 0.0,
+                                "Tỷ lệ vùng tối (%)": 0.0,
+                                "Tỷ lệ nấm mốc (%)": 0.0,
+                                "Số vết hỏng": 0,
+                                "Thời gian bảo quản": "-",
+                                "Khuyến nghị": f"Không thể xử lý file: {e}",
+                                "Gợi ý chế biến": "-",
+                            })
+
+                    progress_bar.empty()
+                    st.session_state.batch_results = batch_rows
+                    st.success(f"✅ Đã phân tích xong {total_files} ảnh!")
+
+            # Hiển thị bảng kết quả & nút tải file Excel
+            if st.session_state.batch_results:
+                df_batch = pd.DataFrame(st.session_state.batch_results)
+
+                # Thống kê nhanh ngay trên giao diện
+                k1, k2, k3, k4 = st.columns(4)
+                k1.metric("Tổng ảnh", len(df_batch))
+                k2.metric("✅ Tươi", int((df_batch["Trạng thái"] == "Tươi").sum()))
+                k3.metric("⚠️ Cần kiểm tra", int((df_batch["Trạng thái"] == "Cần kiểm tra").sum()))
+                k4.metric("🚨 Kém tươi", int((df_batch["Trạng thái"] == "Kém tươi").sum()))
+
+                st.dataframe(df_batch, use_container_width=True, hide_index=True)
+
+                excel_bytes = convert_batch_to_excel(df_batch)
+                file_name = f"FruitCheckAI_Batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+                b_dl, b_clr = st.columns([2, 1])
+                with b_dl:
+                    st.download_button(
+                        label="📥 Tải báo cáo Excel (.xlsx)",
+                        data=excel_bytes,
+                        file_name=file_name,
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        type="primary",
+                        use_container_width=True,
+                    )
+                with b_clr:
+                    if st.button("🗑️ Xóa kết quả lô", use_container_width=True):
+                        st.session_state.batch_results = []
+                        st.rerun()
+            return
+
+        # =========================================================
+        # CHẾ ĐỘ ĐƠN ẢNH / CAMERA (GIỮ NGUYÊN LOGIC CŨ)
+        # =========================================================
         col_left, col_right = st.columns([1, 1.15], gap="large")
 
         with col_left:
-            fruit_options = [
-                "Tự động nhận diện",
-                "🍎 Táo",
-                "🍌 Chuối",
-                "🍓 Dâu tây",
-                "🍊 Cam / Quýt",
-                "🥭 Xoài",
-                "🥑 Bơ"
-            ]
-            default_idx = (
-                fruit_options.index(st.session_state.selected_fruit)
-                if st.session_state.selected_fruit in fruit_options else 0
-            )
             chosen_fruit = st.selectbox(
                 "Loại hoa quả kiểm tra",
                 fruit_options,
@@ -689,19 +834,6 @@ def render_scanner():
                     '</div>',
                     unsafe_allow_html=True
                 )
-
-            b1, b2 = st.columns(2, gap="small")
-            with b1:
-                t1 = "primary" if st.session_state.input_mode == "upload" else "secondary"
-                if st.button("📁 Tải ảnh lên", key="mode_upload", type=t1, use_container_width=True):
-                    st.session_state.input_mode = "upload"
-                    st.rerun()
-
-            with b2:
-                t2 = "primary" if st.session_state.input_mode == "camera" else "secondary"
-                if st.button("📸 Chụp ảnh", key="mode_cam", type=t2, use_container_width=True):
-                    st.session_state.input_mode = "camera"
-                    st.rerun()
 
             if st.session_state.input_mode == "upload":
                 st.markdown('<div class="drop-hint">Chọn hoặc kéo thả ảnh JPG, PNG vào khung bên dưới</div>', unsafe_allow_html=True)
@@ -751,17 +883,15 @@ def render_scanner():
                     st.rerun()
 
         with col_right:
+            # (Giữ nguyên toàn bộ phần hiển thị col_right hiện có của bạn ở đây)
             res = st.session_state.result
             if res is not None:
                 if res["status"] == "Tươi":
-                    badge_cls = "status-badge-fresh"
-                    badge_icon = "✅"
+                    badge_cls, badge_icon = "status-badge-fresh", "✅"
                 elif res["status"] == "Cần kiểm tra":
-                    badge_cls = "status-badge-warn"
-                    badge_icon = "⚠️"
+                    badge_cls, badge_icon = "status-badge-warn", "⚠️"
                 else:
-                    badge_cls = "status-badge-bad"
-                    badge_icon = "🚨"
+                    badge_cls, badge_icon = "status-badge-bad", "🚨"
 
                 culinary_block = ""
                 if st.session_state.settings.get("show_culinary", True):
@@ -815,15 +945,6 @@ def render_scanner():
                     '</div>'
                 )
                 st.markdown(ready_html, unsafe_allow_html=True)
-
-    st.markdown(
-        '<div class="fruits-watermark-row">'
-        '<span class="fruits-big-text">FRUITS</span>'
-        '<span class="fruits-apple-deco">🍎</span>'
-        '</div>',
-        unsafe_allow_html=True
-    )
-
 # =========================================================
 # TRANG 2: TỔNG QUAN
 # =========================================================
