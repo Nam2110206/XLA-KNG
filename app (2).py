@@ -5,6 +5,7 @@ from datetime import datetime
 import hashlib
 import io
 import base64
+from openpyxl.drawing.image import Image as XLImage
 
 from model_utils import load_freshness_model, analyze_fruit_image
 
@@ -444,6 +445,8 @@ if "last_img_hash" not in st.session_state:
 
 if "history" not in st.session_state:
     st.session_state.history = []
+if "batch_results" not in st.session_state:
+    st.session_state.batch_results = []
 
 if "user" not in st.session_state:
     st.session_state.user = None
@@ -538,8 +541,8 @@ def image_to_base64(img: Image.Image) -> str:
     thumb.save(buf, format="JPEG", quality=80)
     return base64.b64encode(buf.getvalue()).decode()
     
-def convert_batch_to_excel(df_results: pd.DataFrame) -> bytes:
-    """Chuyển DataFrame kết quả chạy hàng loạt sang file Excel (.xlsx) định dạng đẹp."""
+ddef convert_batch_to_excel(df_results: pd.DataFrame, thumbnails: list = None) -> bytes:
+    """Chuyển DataFrame kết quả sang Excel (.xlsx) và nhúng trực tiếp ảnh vào từng dòng."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         # Sheet 1: Chi tiết từng ảnh
@@ -566,7 +569,7 @@ def convert_batch_to_excel(df_results: pd.DataFrame) -> bytes:
         }
         pd.DataFrame(summary_data).to_excel(writer, index=False, sheet_name="Tong_hop")
 
-        # Tự động căn chỉnh độ rộng cột cho cả 2 sheet
+        # Căn chỉnh độ rộng cột tự động cho cả 2 sheet
         for sheet_name in writer.sheets:
             worksheet = writer.sheets[sheet_name]
             for col in worksheet.columns:
@@ -576,6 +579,19 @@ def convert_batch_to_excel(df_results: pd.DataFrame) -> bytes:
                     val_str = str(cell.value or "")
                     max_len = max(max_len, len(val_str))
                 worksheet.column_dimensions[col_letter].width = min(max_len + 4, 48)
+
+        # Nhúng ảnh vào cột C ("Ảnh mẫu") của Sheet Ket_qua_chi_tiet
+        ws_detail = writer.sheets["Ket_qua_chi_tiet"]
+        ws_detail.column_dimensions["C"].width = 16  # Độ rộng cột C chứa ảnh
+
+        if thumbnails:
+            for idx, img_bytes in enumerate(thumbnails, start=2):  # Dòng 1 là tiêu đề, dữ liệu bắt đầu từ dòng 2
+                if img_bytes:
+                    ws_detail.row_dimensions[idx].height = 68  # Chiều cao dòng vừa với ảnh 80x80px
+                    xl_img = XLImage(io.BytesIO(img_bytes))
+                    xl_img.width = 80
+                    xl_img.height = 80
+                    ws_detail.add_image(xl_img, f"C{idx}")
 
     return output.getvalue()
 
@@ -651,11 +667,13 @@ else:
 # =========================================================
 # TRANG 1: KIỂM TRA ĐỘ TƯƠI
 # =========================================================
+# =========================================================
+# TRANG 1: KIỂM TRA ĐỘ TƯƠI (ĐƠN ẢNH + HÀNG LOẠT EXCEL)
+# =========================================================
 def render_scanner():
     with st.container(border=True):
         st.markdown('<span class="main-pink-board"></span>', unsafe_allow_html=True)
 
-        # Chọn loại hoa quả áp dụng chung cho mẫu đơn hoặc cả lô ảnh
         fruit_options = [
             "Tự động nhận diện",
             "🍎 Táo",
@@ -670,7 +688,7 @@ def render_scanner():
             if st.session_state.selected_fruit in fruit_options else 0
         )
 
-        # Thanh chọn chế độ 3 nút: Đơn ảnh / Camera / Hàng loạt
+        # Thanh chọn 3 chế độ: Tải 1 ảnh / Chụp ảnh / Chạy hàng loạt
         m1, m2, m3 = st.columns(3, gap="small")
         with m1:
             t1 = "primary" if st.session_state.input_mode == "upload" else "secondary"
@@ -691,7 +709,7 @@ def render_scanner():
         st.write("")
 
         # =========================================================
-        # CHẾ ĐỘ CHẠY HÀNG LOẠT NHIỀU ẢNH & XUẤT EXCEL
+        # CHẾ ĐỘ 1: CHẠY HÀNG LOẠT NHIỀU ẢNH & XUẤT EXCEL CÓ ẢNH
         # =========================================================
         if st.session_state.input_mode == "batch":
             c_opt, c_up = st.columns([1, 1.6], gap="medium")
@@ -702,7 +720,10 @@ def render_scanner():
                     index=default_idx,
                 )
                 st.session_state.selected_fruit = chosen_fruit
-                st.info("💡 Có thể chọn cùng lúc hàng chục ảnh (JPG, PNG). Hệ thống sẽ phân tích tuần tự và xuất bảng Excel 2 sheet.")
+                st.info(
+                    "💡 Chọn cùng lúc nhiều ảnh (JPG, PNG). "
+                    "Hệ thống sẽ phân tích toàn bộ lô và xuất báo cáo Excel kèm hình ảnh từng mẫu."
+                )
 
             with c_up:
                 batch_files = st.file_uploader(
@@ -730,9 +751,18 @@ def render_scanner():
                                 strict=st.session_state.settings["strict_mode"]
                             )
 
+                            # Tạo ảnh thu nhỏ lưu tạm để nhúng vào Excel & xem trên web
+                            thumb_pil = img.copy()
+                            thumb_pil.thumbnail((90, 90))
+                            buf_thumb = io.BytesIO()
+                            thumb_pil.save(buf_thumb, format="JPEG", quality=85)
+                            thumb_bytes = buf_thumb.getvalue()
+                            thumb_b64 = base64.b64encode(thumb_bytes).decode()
+
                             batch_rows.append({
                                 "STT": idx,
                                 "Tên file ảnh": f.name,
+                                "Ảnh mẫu": "",  # Cột C trong Excel sẽ được chèn ảnh trực tiếp
                                 "Loại quả nhận diện": res["fruit"],
                                 "Số quả trong ảnh": res.get("fruit_count", 1),
                                 "Trạng thái": res["status"],
@@ -746,19 +776,22 @@ def render_scanner():
                                 "Thời gian bảo quản": res["preservation"],
                                 "Khuyến nghị": res["advice"],
                                 "Gợi ý chế biến": res["culinary"],
+                                "_img_bytes": thumb_bytes,
+                                "_preview_uri": f"data:image/jpeg;base64,{thumb_b64}",
                             })
 
                             if st.session_state.settings["auto_save"]:
                                 history_item = {k: v for k, v in res.items() if k != "visual_analysis"}
                                 st.session_state.history.insert(0, {
                                     "time": datetime.now().strftime("%H:%M · %d/%m/%Y"),
-                                    "thumb": image_to_base64(img),
+                                    "thumb": thumb_b64,
                                     **history_item
                                 })
                         except Exception as e:
                             batch_rows.append({
                                 "STT": idx,
                                 "Tên file ảnh": f.name,
+                                "Ảnh mẫu": "",
                                 "Loại quả nhận diện": "Lỗi đọc ảnh",
                                 "Số quả trong ảnh": 0,
                                 "Trạng thái": "Lỗi",
@@ -772,32 +805,50 @@ def render_scanner():
                                 "Thời gian bảo quản": "-",
                                 "Khuyến nghị": f"Không thể xử lý file: {e}",
                                 "Gợi ý chế biến": "-",
+                                "_img_bytes": None,
+                                "_preview_uri": None,
                             })
 
                     progress_bar.empty()
                     st.session_state.batch_results = batch_rows
                     st.success(f"✅ Đã phân tích xong {total_files} ảnh!")
 
-            # Hiển thị bảng kết quả & nút tải file Excel
+            # Hiển thị bảng kết quả xem trước & nút tải file Excel
             if st.session_state.batch_results:
-                df_batch = pd.DataFrame(st.session_state.batch_results)
+                raw_df = pd.DataFrame(st.session_state.batch_results)
+                thumbnails = raw_df["_img_bytes"].tolist() if "_img_bytes" in raw_df.columns else []
 
-                # Thống kê nhanh ngay trên giao diện
+                # Dữ liệu xuất Excel (giữ cột "Ảnh mẫu" trống ở cột C để openpyxl chèn ảnh đè lên)
+                df_for_excel = raw_df.drop(columns=["_img_bytes", "_preview_uri"], errors="ignore")
+
+                # Dữ liệu hiển thị trên Web (thay cột trống bằng ảnh base64 để xem trực tiếp)
+                df_for_web = raw_df.drop(columns=["_img_bytes", "Ảnh mẫu"], errors="ignore")
+                if "_preview_uri" in df_for_web.columns:
+                    df_for_web.insert(2, "Ảnh mẫu", df_for_web.pop("_preview_uri"))
+
+                # Thống kê nhanh 4 ô KPI
                 k1, k2, k3, k4 = st.columns(4)
-                k1.metric("Tổng ảnh", len(df_batch))
-                k2.metric("✅ Tươi", int((df_batch["Trạng thái"] == "Tươi").sum()))
-                k3.metric("⚠️ Cần kiểm tra", int((df_batch["Trạng thái"] == "Cần kiểm tra").sum()))
-                k4.metric("🚨 Kém tươi", int((df_batch["Trạng thái"] == "Kém tươi").sum()))
+                k1.metric("Tổng ảnh", len(df_for_web))
+                k2.metric("✅ Tươi", int((df_for_web["Trạng thái"] == "Tươi").sum()))
+                k3.metric("⚠️ Cần kiểm tra", int((df_for_web["Trạng thái"] == "Cần kiểm tra").sum()))
+                k4.metric("🚨 Kém tươi", int((df_for_web["Trạng thái"] == "Kém tươi").sum()))
 
-                st.dataframe(df_batch, use_container_width=True, hide_index=True)
+                st.dataframe(
+                    df_for_web,
+                    column_config={
+                        "Ảnh mẫu": st.column_config.ImageColumn("Ảnh mẫu", width="small")
+                    },
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
-                excel_bytes = convert_batch_to_excel(df_batch)
+                excel_bytes = convert_batch_to_excel(df_for_excel, thumbnails=thumbnails)
                 file_name = f"FruitCheckAI_Batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
 
                 b_dl, b_clr = st.columns([2, 1])
                 with b_dl:
                     st.download_button(
-                        label="📥 Tải báo cáo Excel (.xlsx)",
+                        label="📥 Tải báo cáo Excel kèm ảnh (.xlsx)",
                         data=excel_bytes,
                         file_name=file_name,
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -808,10 +859,18 @@ def render_scanner():
                     if st.button("🗑️ Xóa kết quả lô", use_container_width=True):
                         st.session_state.batch_results = []
                         st.rerun()
+
+            st.markdown(
+                '<div class="fruits-watermark-row">'
+                '<span class="fruits-big-text">FRUITS</span>'
+                '<span class="fruits-apple-deco">🍎</span>'
+                '</div>',
+                unsafe_allow_html=True
+            )
             return
 
         # =========================================================
-        # CHẾ ĐỘ ĐƠN ẢNH / CAMERA (GIỮ NGUYÊN LOGIC CŨ)
+        # CHẾ ĐỘ 2: ĐƠN ẢNH / CAMERA (GIỮ NGUYÊN LOGIC CŨ)
         # =========================================================
         col_left, col_right = st.columns([1, 1.15], gap="large")
 
@@ -883,15 +942,17 @@ def render_scanner():
                     st.rerun()
 
         with col_right:
-            # (Giữ nguyên toàn bộ phần hiển thị col_right hiện có của bạn ở đây)
             res = st.session_state.result
             if res is not None:
                 if res["status"] == "Tươi":
-                    badge_cls, badge_icon = "status-badge-fresh", "✅"
+                    badge_cls = "status-badge-fresh"
+                    badge_icon = "✅"
                 elif res["status"] == "Cần kiểm tra":
-                    badge_cls, badge_icon = "status-badge-warn", "⚠️"
+                    badge_cls = "status-badge-warn"
+                    badge_icon = "⚠️"
                 else:
-                    badge_cls, badge_icon = "status-badge-bad", "🚨"
+                    badge_cls = "status-badge-bad"
+                    badge_icon = "🚨"
 
                 culinary_block = ""
                 if st.session_state.settings.get("show_culinary", True):
@@ -945,6 +1006,14 @@ def render_scanner():
                     '</div>'
                 )
                 st.markdown(ready_html, unsafe_allow_html=True)
+
+    st.markdown(
+        '<div class="fruits-watermark-row">'
+        '<span class="fruits-big-text">FRUITS</span>'
+        '<span class="fruits-apple-deco">🍎</span>'
+        '</div>',
+        unsafe_allow_html=True
+    )
 # =========================================================
 # TRANG 2: TỔNG QUAN
 # =========================================================
