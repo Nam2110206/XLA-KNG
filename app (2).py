@@ -537,7 +537,47 @@ def image_to_base64(img: Image.Image) -> str:
     buf = io.BytesIO()
     thumb.save(buf, format="JPEG", quality=80)
     return base64.b64encode(buf.getvalue()).decode()
+    
+def convert_batch_to_excel(df_results: pd.DataFrame) -> bytes:
+    """Chuyển DataFrame kết quả chạy hàng loạt sang file Excel (.xlsx) định dạng đẹp."""
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        # Sheet 1: Chi tiết từng ảnh
+        df_results.to_excel(writer, index=False, sheet_name="Ket_qua_chi_tiet")
 
+        # Sheet 2: Thống kê tổng hợp lô hàng
+        summary_data = {
+            "Chỉ tiêu": [
+                "Tổng số ảnh đã kiểm tra",
+                "Số mẫu Tươi",
+                "Số mẫu Cần kiểm tra",
+                "Số mẫu Kém tươi",
+                "Chỉ số tươi trung bình",
+                "Thời gian xuất báo cáo",
+            ],
+            "Giá trị": [
+                len(df_results),
+                int((df_results["Trạng thái"] == "Tươi").sum()),
+                int((df_results["Trạng thái"] == "Cần kiểm tra").sum()),
+                int((df_results["Trạng thái"] == "Kém tươi").sum()),
+                f"{round(df_results['Chỉ số tươi (/100)'].mean(), 1)}/100" if len(df_results) > 0 else "0/100",
+                datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
+            ],
+        }
+        pd.DataFrame(summary_data).to_excel(writer, index=False, sheet_name="Tong_hop")
+
+        # Tự động căn chỉnh độ rộng cột cho cả 2 sheet
+        for sheet_name in writer.sheets:
+            worksheet = writer.sheets[sheet_name]
+            for col in worksheet.columns:
+                max_len = 0
+                col_letter = col[0].column_letter
+                for cell in col:
+                    val_str = str(cell.value or "")
+                    max_len = max(max_len, len(val_str))
+                worksheet.column_dimensions[col_letter].width = min(max_len + 4, 48)
+
+    return output.getvalue()
 
 @st.cache_resource
 def get_cached_model():
