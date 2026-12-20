@@ -31,7 +31,7 @@ LABELS_PATH = os.path.join(MODEL_DIR, "class_names.json")
 
 # Nếu bạn lưu file model trên GitHub Releases (repo Public), dán link vào 2 biến dưới.
 # Nếu đã đẩy thẳng file vào thư mục models/ bằng git push thì để trống "" là được.
-MODEL_URL = ""
+MODEL_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/fruit_model_inference.keras"
 LABELS_URL = ""
 
 IMG_SIZE = (224, 224)
