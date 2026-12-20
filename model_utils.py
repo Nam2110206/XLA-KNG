@@ -1069,4 +1069,47 @@ def analyze_fruit_image(
         "brown_ratio": brown_ratio,
         "dark_ratio": dark_ratio,
         "mold_ratio": mold_ratio,
-        "total_defect_ratio":
+        "total_defect_ratio":total_defect_ratio,
+        "max_defect_ratio": max_defect_ratio,
+        "num_defects": num_defects,
+        "fruit_count": fruit_count,
+        "per_fruit": per_fruit,
+        "visual_analysis": cv_stats["visual_analysis"],
+    }
+
+    # 4. Phân tầng quyết định cuối cùng & tư vấn theo đúng loại quả
+    meta = FRUIT_ADVICE_MAP.get(fruit_key)
+
+    if status_raw == "Other" or confidence < 50:
+        status = "Cần kiểm tra"
+        is_fresh = False
+        preservation = "Không xác định"
+        advice = "Ảnh có độ tự tin thấp hoặc không thuộc 6 loại quả mô hình đã học (Táo, Chuối, Nho, Xoài, Cam, Dâu tây)."
+        culinary = "Vui lòng chụp rõ quả hơn dưới ánh sáng đều và thử lại."
+    elif is_fresh_pred and confidence >= conf_threshold and brown_ratio < brown_limit and mold_ratio < mold_limit:
+        status = "Tươi"
+        is_fresh = True
+        preservation = meta["fresh_preserve"] if meta else "5 - 7 ngày (Ngăn mát 2°C – 4°C)"
+        advice = meta["fresh_advice"] if meta else "Hoa quả đạt độ tươi chuẩn, vỏ căng và tỷ lệ vùng sẫm màu thấp."
+        culinary = meta["fresh_culinary"] if meta else "Thưởng thức tươi trực tiếp, làm salad hoặc ép lạnh."
+    elif is_fresh_pred or (freshness_index >= 48 and rotten_prob < 75):
+        status = "Cần kiểm tra"
+        is_fresh = False
+        preservation = meta["warn_preserve"] if meta else "1 - 3 ngày (Ưu tiên dùng sớm)"
+        advice = meta["warn_advice"] if meta else f"Phát hiện {brown_ratio}% diện tích vỏ sẫm màu. Nên kiểm tra bằng tay và ưu tiên dùng sớm."
+        culinary = meta["warn_culinary"] if meta else "Thích hợp xay sinh tố, làm sữa chua dầm hoặc nướng bánh."
+    else:
+        status = "Kém tươi"
+        is_fresh = False
+        preservation = meta["rotten_preserve"] if meta else "Dùng ngay / Loại bỏ phần hỏng"
+        advice = meta["rotten_advice"] if meta else "Phát hiện dấu hiệu hư hỏng hoặc thâm nhũn rõ rệt. Cần loại bỏ phần hỏng trước khi sử dụng."
+        culinary = meta["rotten_culinary"] if meta else "Không khuyến nghị chế biến nếu đã hỏng nặng hoặc có mùi lạ."
+
+    return {
+        **base_result,
+        "status": status,
+        "is_fresh": is_fresh,
+        "preservation": preservation,
+        "advice": advice,
+        "culinary": culinary,
+    }
