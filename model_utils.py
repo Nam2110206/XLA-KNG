@@ -23,7 +23,7 @@ LABEL_CANDIDATES = [
 
 # Nếu bạn lưu model trên GitHub Releases (repo Public), dán link tải vào 2 dòng dưới.
 # Nếu đã đẩy thẳng file vào thư mục models/ bằng git push thì để trống "".
-MODEL_URL = ""
+MODEL_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/fruit_model_inference.keras"
 LABELS_URL = ""
 
 IMG_SIZE = (224, 224)
