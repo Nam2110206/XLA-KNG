@@ -21,12 +21,17 @@ LABEL_CANDIDATES = [
     "class_names.json",
 ]
 
-# Nếu bạn lưu model trên GitHub Releases (repo Public), dán link tải vào 2 dòng dưới.
-# Nếu đã đẩy thẳng file vào thư mục models/ bằng git push thì để trống "".
+# Link tải trực tiếp từ GitHub Releases (repo Public).
+# Nếu đã đẩy thẳng file vào thư mục models/ thì có thể để trống "".
 MODEL_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/fruit_model_inference.keras"
 LABELS_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/class_names.json"
 
 IMG_SIZE = (224, 224)
+NO_FRUIT_STATUS = "Không nhận dc ảnh"
+
+# Ngưỡng phát hiện ảnh không có quả
+NO_FRUIT_MIN_CONF_PCT = 45.0     # Top-1 xác suất softmax tối thiểu (%)
+NO_FRUIT_MAX_ENTROPY = 0.78      # Entropy chuẩn hóa tối đa (0 = rất chắc chắn, 1 = đoán mò)
 
 DEFAULT_CLASS_NAMES = [
     "FreshApple", "FreshBanana", "FreshGrape",
@@ -108,7 +113,7 @@ FRUIT_ADVICE_MAP = {
         "rotten_preserve": "Loại bỏ ngay quả nhũn/mốc",
         "fresh_advice": "Dâu tây đỏ mọng, tươi tốt. Không rửa trước khi cất; xếp 1 lớp trong hộp có lót khăn giấy khô hút ẩm.",
         "warn_advice": "Dâu tây rất nhạy cảm với độ ẩm, hãy lọc bỏ quả dập nhẹ và rửa ăn ngay trong ngày.",
-        "rotten_advice": "Phát hiện dấu hiệu dập nhũn hoặc mốc trắng trên dâu tây. Nấm mốc dễ thấm sâu vào thịt quả mềm, nên bỏ.",
+        "rotten_advice": "Phát hiện dấu hiệu dập nhũn hoặc mốc trắng/xám trên dâu tây. Nấm mốc dễ thấm sâu vào thịt quả mềm, nên bỏ.",
         "fresh_culinary": "Ăn tươi, trộn sữa chua Hy Lạp, trang trí bánh hoặc làm sinh tố.",
         "warn_culinary": "Cắt bỏ phần dập nhẹ, sên mứt dâu tây hoặc nấu siro dâu.",
         "rotten_culinary": "Không khuyến nghị chế biến thực phẩm khi dâu đã nhũn hoặc mốc.",
@@ -120,16 +125,31 @@ FRUIT_ADVICE_MAP = {
 # PHẦN 1: MÔ HÌNH DEEP LEARNING (EFFICIENTNETV2B0 - TENSORFLOW/KERAS)
 # =========================================================
 def _download_if_missing(url: str, save_path: str):
-    if url and not os.path.exists(save_path):
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        urllib.request.urlretrieve(url, save_path)
+    if not url or os.path.exists(save_path):
+        return
+
+    parent = os.path.dirname(save_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    tmp_path = f"{save_path}.tmp"
+    try:
+        urllib.request.urlretrieve(url, tmp_path)
+        os.replace(tmp_path, save_path)
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise RuntimeError(f"Không thể tải file từ {url}: {e}") from e
 
 
 def _normalize_fruit_key(raw_name: str):
     """Chuẩn hóa mọi biến thể tên quả (FreshApple, apples, 🍎 Táo...) về 1 trong 6 khóa chuẩn."""
     if not raw_name:
         return None
-    low = raw_name.lower()
+    low = str(raw_name).lower()
     if "apple" in low or "táo" in low:
         return "apple"
     if "banana" in low or "chuối" in low:
@@ -146,7 +166,7 @@ def _normalize_fruit_key(raw_name: str):
 
 
 def _parse_class_label(label: str):
-    low = label.lower()
+    low = str(label).lower()
     if low.startswith("fresh"):
         return "Fresh", _normalize_fruit_key(label[5:]) or label[5:]
     if low.startswith("rotten"):
@@ -206,12 +226,142 @@ def _predict_probs_tta(model, rgb_image: Image.Image) -> np.ndarray:
         np.fliplr(np.flipud(arr)),
     ], axis=0)
 
-    preds = model.predict(batch, verbose=0)
+    preds = np.asarray(model.predict(batch, verbose=0), dtype=np.float32)
     return np.mean(preds, axis=0)
 
 
+def _tinh_entropy_chuan_hoa(probs: np.ndarray) -> float:
+    """Tính entropy Shannon chuẩn hóa về [0, 1] để nhận diện ảnh ngoài phân bố."""
+    if probs is None or len(probs) <= 1:
+        return 0.0
+    p = np.asarray(probs, dtype=np.float64)
+    total = float(np.sum(p))
+    if total <= 0:
+        return 1.0
+    p = np.clip(p / total, 1e-12, 1.0)
+    entropy = -float(np.sum(p * np.log(p)))
+    return entropy / float(np.log(len(p)))
+
+
 # =========================================================
-# PHẦN 2: PIPELINE XỬ LÝ ẢNH OPENCV (GIỮ NGUYÊN + MỞ RỘNG 6 LOẠI QUẢ)
+# PHẦN 2: KIỂM TRA ẢNH RỖNG & TẠO PHẢN HỒI KHI KHÔNG CÓ QUẢ
+# =========================================================
+def _kiem_tra_anh_rong(rgb_image: Image.Image):
+    """
+    Phát hiện sớm ảnh không hợp lệ hoặc hoàn toàn rỗng (màu đơn sắc, trắng/đen toàn bộ).
+    Trả về (is_empty: bool, reason: str).
+    """
+    if rgb_image is None:
+        return True, "Không đọc được dữ liệu ảnh đầu vào."
+
+    w, h = rgb_image.size
+    if min(w, h) < 20:
+        return True, "Kích thước ảnh quá nhỏ để phân tích hoa quả."
+
+    arr_rgb = np.array(rgb_image, dtype=np.uint8)
+    if arr_rgb.size == 0:
+        return True, "Ảnh đầu vào bị rỗng."
+
+    anh_bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
+    anh_hsv = cv2.cvtColor(anh_bgr, cv2.COLOR_BGR2HSV)
+    anh_gray = cv2.cvtColor(anh_bgr, cv2.COLOR_BGR2GRAY)
+
+    std_gray = float(np.std(anh_gray))
+    mean_s = float(np.mean(anh_hsv[:, :, 1]))
+    mean_v = float(np.mean(anh_hsv[:, :, 2]))
+
+    if std_gray < 8.0:
+        return True, "Ảnh gần như một màu đồng nhất, không có quả nào trong khung hình."
+    if mean_v < 12.0:
+        return True, "Ảnh quá tối hoặc toàn màu đen, không nhận diện được quả."
+    if mean_v > 248.0 and mean_s < 12.0:
+        return True, "Ảnh trắng trống, không phát hiện quả nào trong khung hình."
+
+    return False, ""
+
+
+def _tao_anh_canh_bao_khong_qua(rgb_image):
+    """Tạo ảnh minh họa khi không phát hiện được quả (làm tối ảnh và kẻ khung đỏ)."""
+    if rgb_image is None:
+        canvas = np.full((260, 360, 3), 245, dtype=np.uint8)
+        cv2.rectangle(canvas, (6, 6), (353, 253), (180, 30, 30), 4)
+        cv2.putText(
+            canvas,
+            "KHONG NHAN DC ANH",
+            (48, 136),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.75,
+            (163, 29, 24),
+            2,
+            cv2.LINE_AA,
+        )
+        return Image.fromarray(canvas)
+
+    img_rgb = np.array(rgb_image.convert("RGB"), dtype=np.uint8)
+    img_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+    anh_nho = tien_xu_ly_anh(img_bgr, kich_thuoc=360)
+    h, w = anh_nho.shape[:2]
+
+    vis = (cv2.cvtColor(anh_nho, cv2.COLOR_BGR2RGB).astype(np.float32) * 0.42).astype(np.uint8)
+    cv2.rectangle(vis, (3, 3), (w - 4, h - 4), (220, 40, 40), 4)
+
+    text = "KHONG NHAN DC ANH"
+    font_scale = max(0.48, min(0.75, w / 460.0))
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 2)
+    tx = max(8, (w - tw) // 2)
+    ty = max(th + 12, (h + th) // 2)
+
+    cv2.rectangle(
+        vis,
+        (max(0, tx - 10), max(0, ty - th - 10)),
+        (min(w, tx + tw + 10), min(h, ty + 10)),
+        (163, 29, 24),
+        -1,
+    )
+    cv2.putText(vis, text, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), 2, cv2.LINE_AA)
+    return Image.fromarray(vis)
+
+
+def _tao_ket_qua_khong_nhan_duoc_anh(
+    rgb_image,
+    reason: str = "",
+    raw_label: str = "",
+    top3=None,
+    confidence: int = 0,
+):
+    detail_advice = (
+        f"{NO_FRUIT_STATUS}. {reason} "
+        "Vui lòng đặt rõ 1 trong 6 loại quả (Táo, Chuối, Nho, Xoài, Cam, Dâu tây) ở giữa khung hình, đủ ánh sáng và thử lại."
+    ).strip()
+
+    return {
+        "raw_label": raw_label,
+        "top3": top3 or [],
+        "fruit": "Không xác định",
+        "status": NO_FRUIT_STATUS,
+        "is_fresh": False,
+        "confidence": int(confidence),
+        "freshness_index": 0,
+        "surface_score": 0,
+        "color": "Không phát hiện quả",
+        "surface": "Không phát hiện bề mặt quả hợp lệ",
+        "brown_ratio": 0.0,
+        "dark_ratio": 0.0,
+        "mold_ratio": 0.0,
+        "total_defect_ratio": 0.0,
+        "max_defect_ratio": 0.0,
+        "num_defects": 0,
+        "fruit_count": 0,
+        "per_fruit": [],
+        "preservation": "Không áp dụng",
+        "advice": detail_advice,
+        "culinary": "Chưa có gợi ý chế biến do không phát hiện được quả.",
+        "visual_analysis": _tao_anh_canh_bao_khong_qua(rgb_image),
+    }
+
+
+# =========================================================
+# PHẦN 3: PIPELINE XỬ LÝ ẢNH OPENCV (GRABCUT + 6 LOẠI QUẢ)
 # =========================================================
 def doc_anh(duong_dan):
     if not os.path.exists(duong_dan):
@@ -235,6 +385,29 @@ def tien_xu_ly_anh(anh, kich_thuoc=360):
     return anh_loc
 
 
+def _la_nen_don_dieu(anh_hsv, anh_lab) -> bool:
+    """Kiểm tra xem khung hình có quá phẳng/ít đối tượng nổi bật hay không (tường trơn, bàn trống...)."""
+    l_vals = anh_lab[:, :, 0]
+    a_vals = anh_lab[:, :, 1]
+    b_vals = anh_lab[:, :, 2]
+    s_vals = anh_hsv[:, :, 1]
+
+    if (
+        float(np.std(l_vals)) < 14.0
+        and float(np.std(a_vals)) < 7.0
+        and float(np.std(b_vals)) < 7.0
+        and float(np.std(s_vals)) < 18.0
+    ):
+        return True
+
+    l_span = float(np.percentile(l_vals, 95) - np.percentile(l_vals, 5))
+    s_span = float(np.percentile(s_vals, 95) - np.percentile(s_vals, 5))
+    if l_span < 30.0 and s_span < 18.0:
+        return True
+
+    return False
+
+
 def _uoc_luong_khung_grabcut(anh_hsv, multi_fruit=False):
     h, w = anh_hsv.shape[:2]
     if multi_fruit:
@@ -242,7 +415,14 @@ def _uoc_luong_khung_grabcut(anh_hsv, multi_fruit=False):
     else:
         rect_mac_dinh = (int(w * 0.08), int(h * 0.08), int(w * 0.84), int(h * 0.84))
 
-    kenh_s = anh_hsv[:, :, 1]
+    # Loại nhẹ nền trời xanh sáng (không trùng màu 6 loại quả mục tiêu) khi ước lượng khung
+    H = anh_hsv[:, :, 0]
+    S = anh_hsv[:, :, 1]
+    V = anh_hsv[:, :, 2]
+    bau_troi = (H >= 95) & (H <= 130) & (S >= 35) & (V >= 150)
+
+    kenh_s = S.copy()
+    kenh_s[bau_troi] = 0
     _, thresh_s = cv2.threshold(kenh_s, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     thresh_s = cv2.morphologyEx(thresh_s, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     thresh_s = cv2.morphologyEx(thresh_s, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
@@ -305,25 +485,31 @@ def _loc_cum_qua_hop_le(cnt, anh_hsv, is_clean_bg):
         mask_tmp = np.zeros(anh_hsv.shape[:2], dtype=np.uint8)
         cv2.drawContours(mask_tmp, [cnt], -1, 255, thickness=cv2.FILLED)
         sat_vals = anh_hsv[:, :, 1][mask_tmp > 0]
-        if len(sat_vals) == 0 or float(np.mean(sat_vals)) < 32.0:
+        if len(sat_vals) == 0 or float(np.mean(sat_vals)) < 30.0:
             return False
 
     return True
 
 
-def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
+def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025, allow_empty=False):
     """
     Tách đối tượng quả khỏi nền.
-    - multi_fruit=False : Chỉ giữ 1 quả lớn nhất (nhanh, miễn nhiễm vật thể nền rìa ảnh).
+    - multi_fruit=False : Chỉ giữ 1 quả lớn nhất.
     - multi_fruit=True  : Giữ tất cả các quả đặt rời nhau (>= min_area_ratio khung hình).
     - multi_fruit="auto": Tự nhận diện 1 hay nhiều quả, kèm lọc chống nhận nhầm nền tạp.
+    - allow_empty=True  : Trả về [] nếu thực sự không tìm thấy quả nào (thay vì lấy cả ảnh).
     """
     h, w = anh.shape[:2]
     anh_hsv = cv2.cvtColor(anh, cv2.COLOR_BGR2HSV)
+    anh_lab = cv2.cvtColor(anh, cv2.COLOR_BGR2LAB)
 
     nen_trang = (anh_hsv[:, :, 1] < 25) & (anh_hsv[:, :, 2] > 235)
     nen_den = anh_hsv[:, :, 2] < 12
     is_clean_bg = float(np.mean(nen_trang)) > 0.15
+    empty_return = [] if allow_empty else [np.ones((h, w), dtype=np.uint8) * 255]
+
+    if not is_clean_bg and allow_empty and _la_nen_don_dieu(anh_hsv, anh_lab):
+        return []
 
     use_union_rect = multi_fruit is True or multi_fruit == "auto"
 
@@ -341,6 +527,8 @@ def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
                 (mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0
             ).astype(np.uint8)
         except Exception:
+            if allow_empty:
+                return []
             mask_raw = np.ones((h, w), dtype=np.uint8) * 255
 
         mask_raw[nen_trang | nen_den] = 0
@@ -354,10 +542,12 @@ def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
         if contours:
             cnt_max = max(contours, key=cv2.contourArea)
             if cv2.contourArea(cnt_max) > (h * w * 0.05):
+                if allow_empty and not _loc_cum_qua_hop_le(cnt_max, anh_hsv, is_clean_bg):
+                    return []
                 mask_one = np.zeros((h, w), dtype=np.uint8)
                 cv2.drawContours(mask_one, [cnt_max], -1, 255, thickness=cv2.FILLED)
                 return [mask_one]
-        return [np.ones((h, w), dtype=np.uint8) * 255]
+        return empty_return
 
     mask_raw = cv2.morphologyEx(
         mask_raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -368,7 +558,7 @@ def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
 
     contours, _ = cv2.findContours(mask_raw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
-        return [np.ones((h, w), dtype=np.uint8) * 255]
+        return empty_return
 
     min_area = h * w * min_area_ratio
     candidates = []
@@ -378,7 +568,7 @@ def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
             candidates.append((area, cnt))
 
     if not candidates:
-        return [np.ones((h, w), dtype=np.uint8) * 255]
+        return empty_return
 
     candidates.sort(key=lambda item: item[0], reverse=True)
     max_area = candidates[0][0]
@@ -391,6 +581,8 @@ def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
                 continue
             if len(valid_items) > 0 and not _loc_cum_qua_hop_le(cnt, anh_hsv, is_clean_bg):
                 continue
+            if allow_empty and len(valid_items) == 0 and not _loc_cum_qua_hop_le(cnt, anh_hsv, is_clean_bg):
+                continue
         else:
             if not is_clean_bg and not _loc_cum_qua_hop_le(cnt, anh_hsv, is_clean_bg):
                 continue
@@ -399,6 +591,8 @@ def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
         valid_items.append((y, x, cnt))
 
     if not valid_items:
+        if allow_empty:
+            return []
         cnt_top = candidates[0][1]
         mask_one = np.zeros((h, w), dtype=np.uint8)
         cv2.drawContours(mask_one, [cnt_top], -1, 255, thickness=cv2.FILLED)
@@ -456,7 +650,7 @@ def _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua):
     return "apple"
 
 
-def _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm):
+def _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm, anh_hsv=None, anh_lab=None):
     kernel_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     mask_loi = cv2.erode(mask_qua, kernel_erode, iterations=1)
     if np.count_nonzero(mask_loi) < 50:
@@ -483,22 +677,44 @@ def _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm):
                     loai_bo = (proj < p_min + margin) | (proj > p_max - margin)
                     mask_loi[ys[loai_bo], xs[loai_bo]] = 0
 
+    # Dâu tây: loại bỏ đài lá xanh và cuống để không làm sai mốc vỏ khỏe hoặc báo mốc giả
+    elif loai_qua_norm == "strawberry" and anh_hsv is not None and anh_lab is not None:
+        H = anh_hsv[:, :, 0]
+        S = anh_hsv[:, :, 1]
+        A = anh_lab[:, :, 1]
+        mask_la = ((H >= 30) & (H <= 95) & (S >= 30) & (A < 126)).astype(np.uint8) * 255
+        mask_la = cv2.dilate(
+            mask_la, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1
+        )
+        mask_con_lai = cv2.bitwise_and(mask_loi, cv2.bitwise_not(mask_la))
+        if np.count_nonzero(mask_con_lai) >= 0.25 * np.count_nonzero(mask_loi):
+            mask_loi = mask_con_lai
+
     return mask_loi
 
 
 def _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi):
     choi_sang = (anh_hsv[:, :, 2] > 238) & (anh_hsv[:, :, 1] < 38)
-    valid_mask = (mask_loi > 0) & (~choi_sang)
+    choi_nhe = (anh_hsv[:, :, 2] > 225) & (anh_hsv[:, :, 1] < 32)
+
+    # Loại thêm pixel khe tối sâu (V < 25) để không kéo tụt mốc sáng của chùm nho
+    valid_mask = (mask_loi > 0) & (~choi_sang) & (anh_hsv[:, :, 2] >= 25)
+    if np.count_nonzero(valid_mask) < 30:
+        valid_mask = (mask_loi > 0) & (~choi_sang)
     if np.count_nonzero(valid_mask) < 30:
         valid_mask = mask_loi > 0
-
     if np.count_nonzero(valid_mask) == 0:
         return None
 
     v_ref = float(np.percentile(anh_hsv[:, :, 2][valid_mask], 75))
+    s_ref = float(np.percentile(anh_hsv[:, :, 1][valid_mask], 75))
     l_ref = float(np.percentile(anh_lab[:, :, 0][valid_mask], 75))
     a_ref = float(np.percentile(anh_lab[:, :, 1][valid_mask], 75))
     b_ref = float(np.percentile(anh_lab[:, :, 2][valid_mask], 75))
+
+    l_med = float(np.median(anh_lab[:, :, 0][valid_mask]))
+    a_med = float(np.median(anh_lab[:, :, 1][valid_mask]))
+    b_med = float(np.median(anh_lab[:, :, 2][valid_mask]))
 
     _, _, bw, bh = cv2.boundingRect(mask_loi)
     k_ref = max(1, min(bw, bh))
@@ -506,7 +722,6 @@ def _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi):
     k_bh = max(9, min(25, int(k_ref * 0.18) | 1))
 
     L_raw = anh_lab[:, :, 0].astype(np.float32)
-    l_med = float(np.median(L_raw[valid_mask]))
     L_filled = np.where(mask_loi > 0, L_raw, l_med).astype(np.float32)
 
     bg_illum = cv2.GaussianBlur(L_filled, (k_blur, k_blur), 0)
@@ -515,23 +730,40 @@ def _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi):
     kernel_bh = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bh, k_bh))
     blackhat = cv2.morphologyEx(L_filled.astype(np.uint8), cv2.MORPH_BLACKHAT, kernel_bh)
 
+    # Làm mờ 5x5 trước Black-Hat để triệt hạt dâu tây và chấm li ti (lenticels) trên xoài
+    L_smooth = cv2.GaussianBlur(L_filled, (5, 5), 0)
+    blackhat_smooth = cv2.morphologyEx(L_smooth.astype(np.uint8), cv2.MORPH_BLACKHAT, kernel_bh)
+
+    # Độ nhám cục bộ (std kênh L): phân biệt mốc bông sần với lớp phấn nho tự nhiên mịn
+    l_mean = cv2.blur(L_filled, (7, 7))
+    l_sq_mean = cv2.blur(L_filled * L_filled, (7, 7))
+    l_std = np.sqrt(np.maximum(l_sq_mean - l_mean * l_mean, 0.0))
+
     return {
         "v_ref": v_ref,
+        "s_ref": s_ref,
         "l_ref": l_ref,
         "a_ref": a_ref,
         "b_ref": b_ref,
+        "l_med": l_med,
+        "a_med": a_med,
+        "b_med": b_med,
         "L_norm": L_norm,
         "blackhat": blackhat,
+        "blackhat_smooth": blackhat_smooth,
+        "l_std": l_std,
         "choi_sang": choi_sang,
+        "choi_nhe": choi_nhe,
     }
 
 
 def tao_mask_mau(anh, mask_qua, loai_qua=None):
+    """Phát hiện vết thâm/nâu đặc thù theo từng loại trong 6 loại quả."""
     anh_hsv = cv2.cvtColor(anh, cv2.COLOR_BGR2HSV)
     anh_lab = cv2.cvtColor(anh, cv2.COLOR_BGR2LAB)
 
     loai_qua_norm = _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua)
-    mask_loi = _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm)
+    mask_loi = _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm, anh_hsv, anh_lab)
     stats = _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi)
     if stats is None:
         return np.zeros_like(mask_qua)
@@ -543,10 +775,16 @@ def tao_mask_mau(anh, mask_qua, loai_qua=None):
     A = anh_lab[:, :, 1].astype(np.float32)
     B = anh_lab[:, :, 2].astype(np.float32)
 
-    v_ref, l_ref, a_ref, b_ref = stats["v_ref"], stats["l_ref"], stats["a_ref"], stats["b_ref"]
+    v_ref, s_ref = stats["v_ref"], stats["s_ref"]
+    l_ref, a_ref, b_ref = stats["l_ref"], stats["a_ref"], stats["b_ref"]
+    l_med, a_med = stats["l_med"], stats["a_med"]
     L_norm = stats["L_norm"]
     blackhat = stats["blackhat"]
+    blackhat_smooth = stats["blackhat_smooth"]
     delta_ab = np.sqrt((A - a_ref) ** 2 + (B - b_ref) ** 2)
+
+    open_size = 3
+    close_size = 9
 
     if loai_qua_norm == "banana":
         mask_mau = (
@@ -557,7 +795,7 @@ def tao_mask_mau(anh, mask_qua, loai_qua=None):
             (S >= 35)
         )
         close_size = 5
-    elif loai_qua_norm == "orange" or (loai_qua_norm == "mango" and a_ref > 145):
+    elif loai_qua_norm == "orange":
         mask_mau = (
             (mask_loi > 0) &
             ((L_norm < 114) | (blackhat > 18)) &
@@ -566,30 +804,63 @@ def tao_mask_mau(anh, mask_qua, loai_qua=None):
             (H >= 8) & (H <= 32) &
             ((A < a_ref - 6) | (delta_ab > 20))
         )
-        close_size = 9
-    elif loai_qua_norm == "grape":
-        # Nho (nhất là nho tím/đen): ưu tiên chênh lệch độ sáng cục bộ để tránh báo giả
-        mask_mau = (
-            (mask_loi > 0) &
-            ((L_norm < 102) | (blackhat > 24)) &
-            (V < v_ref * 0.76) &
-            (H >= 6) & (H <= 28) &
-            (S >= 35)
-        )
-        close_size = 5
     elif loai_qua_norm == "strawberry":
-        # Dâu tây: loại trừ đài lá xanh (H 35..85), chỉ bắt vùng nâu sậm / thâm nhũn
+        # Thâm nhũn/nâu: tụt độ đỏ (A), tụt độ bão hòa và sụt sáng cục bộ (đã lọc hạt dâu)
         mask_mau = (
             (mask_loi > 0) &
-            ((L_norm < 106) | (blackhat > 22)) &
-            (V < v_ref * 0.75) &
-            (L < l_ref * 0.82) &
-            ((H <= 24) | (H >= 165)) &
-            (S >= 30)
+            (
+                ((L_norm < 105) & (V < v_ref * 0.72) & (A < a_ref - 10.0)) |
+                ((blackhat_smooth > 20) & (L < l_ref * 0.76) & (S < s_ref * 0.82)) |
+                ((H >= 8) & (H <= 28) & (L < l_ref * 0.82) & (S >= 30) & (A < a_ref - 16.0))
+            )
         )
         close_size = 7
+        open_size = 5
+    elif loai_qua_norm == "grape":
+        is_green_grape = (a_med < 126.0) and (l_med > 75.0)
+        if is_green_grape:
+            # Nho xanh thâm/nâu: ngả nâu (A tăng) và tối hơn vỏ xanh khỏe
+            mask_mau = (
+                (mask_loi > 0) & (V >= 22) &
+                (
+                    ((A > a_med + 7.0) & (L < l_ref * 0.85) & (S >= 25)) |
+                    ((L_norm < 106) & (V < v_ref * 0.75) & (H >= 5) & (H <= 28) & (S >= 30))
+                )
+            )
+        else:
+            # Nho đỏ/tím/đen: tránh khe tối sâu (V < 22), bắt vết héo nâu hoặc sụt sáng cục bộ mạnh
+            mask_mau = (
+                (mask_loi > 0) & (V >= 22) &
+                (
+                    ((L_norm < 104) & (H >= 5) & (H <= 26) & (S >= 30) & (V < v_ref * 0.82)) |
+                    ((blackhat_smooth > 24) & (L_norm < 100) & (V < v_ref * 0.75))
+                )
+            )
+        close_size = 5
+        open_size = 5
+    elif loai_qua_norm == "mango":
+        if a_med < 122.0:
+            # Xoài xanh: thâm nâu làm tăng kênh A và giảm độ sáng L
+            mask_mau = (
+                (mask_loi > 0) &
+                (
+                    ((A > a_med + 6.0) & (L < l_ref * 0.86) & (L_norm < 112)) |
+                    ((blackhat_smooth > 19) & (V < v_ref * 0.74) & (S < s_ref * 0.84))
+                )
+            )
+        else:
+            # Xoài vàng / má đỏ: bắt thán thư & thâm nâu nhưng bảo vệ má đỏ tươi sáng
+            mask_mau = (
+                (mask_loi > 0) &
+                (
+                    ((L_norm < 110) & (V < v_ref * 0.78) & (L < l_ref * 0.85) & (H >= 4) & (H <= 28) & (S >= 30)) |
+                    ((blackhat_smooth > 19) & (V < v_ref * 0.74) & (S < s_ref * 0.82))
+                )
+            )
+        close_size = 7
+        open_size = 5
     else:
-        # Táo & Xoài vàng/xanh
+        # Táo
         mask_mau = (
             (mask_loi > 0) &
             ((L_norm < 112) | (blackhat > 18)) &
@@ -598,28 +869,27 @@ def tao_mask_mau(anh, mask_qua, loai_qua=None):
             (H >= 5) & (H <= 28) &
             (S >= 35)
         )
-        close_size = 9
 
     mask_mau = mask_mau.astype(np.uint8) * 255
     mask_mau = cv2.morphologyEx(
         mask_mau, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_size, close_size))
     )
     mask_mau = cv2.morphologyEx(
-        mask_mau, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        mask_mau, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_size, open_size))
     )
     return mask_mau
 
 
 def tao_mask_moc(anh, mask_qua, loai_qua=None):
-    """Phát hiện nấm mốc trắng phấn / mốc xanh lục (đặc trưng của Cam, Dâu tây, Nho)."""
+    """Phát hiện nấm mốc cho Cam (trắng/xanh), Dâu tây (mốc xám Botrytis), Nho & Xoài (mốc trắng/xám)."""
     anh_hsv = cv2.cvtColor(anh, cv2.COLOR_BGR2HSV)
     anh_lab = cv2.cvtColor(anh, cv2.COLOR_BGR2LAB)
 
     loai_qua_norm = _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua)
-    if loai_qua_norm not in ("orange", "strawberry", "grape"):
+    if loai_qua_norm not in ("orange", "strawberry", "grape", "mango"):
         return np.zeros_like(mask_qua)
 
-    mask_loi = _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm)
+    mask_loi = _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm, anh_hsv, anh_lab)
     stats = _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi)
     if stats is None:
         return np.zeros_like(mask_qua)
@@ -628,16 +898,50 @@ def tao_mask_moc(anh, mask_qua, loai_qua=None):
     S = anh_hsv[:, :, 1].astype(np.float32)
     V = anh_hsv[:, :, 2].astype(np.float32)
     L = anh_lab[:, :, 0].astype(np.float32)
+    A = anh_lab[:, :, 1].astype(np.float32)
+    B = anh_lab[:, :, 2].astype(np.float32)
+
     choi_sang = stats["choi_sang"]
+    choi_nhe = stats["choi_nhe"]
+    L_norm = stats["L_norm"]
+    l_std = stats["l_std"]
 
     if loai_qua_norm == "orange":
         moc_trang = (mask_loi > 0) & (~choi_sang) & (S < 68) & (L >= 115) & (V < 238)
         moc_xanh = (mask_loi > 0) & (H >= 35) & (H <= 88) & (S >= 28) & (V >= 55)
         mask_moc = (moc_trang | moc_xanh).astype(np.uint8) * 255
+    elif loai_qua_norm == "strawberry":
+        # Mốc xám/trắng trung tính (Botrytis), tránh ánh bóng loá và vùng vỏ đỏ/hồng
+        moc_dau = (
+            (mask_loi > 0) & (~choi_nhe) &
+            (S < 58) & (L >= 100) & (L <= 228) & (V < 232) &
+            (np.abs(A - 128.0) < 16.0) &
+            (np.abs(B - 128.0) < 20.0)
+        )
+        mask_moc = moc_dau.astype(np.uint8) * 255
+    elif loai_qua_norm == "grape":
+        is_green_grape = (stats["a_med"] < 126.0) and (stats["l_med"] > 75.0)
+        s_moc_max = 32 if is_green_grape else 38
+        # Lọc thêm l_std >= 7.0 và L_norm > 130 để không bắt nhầm lớp phấn trắng tự nhiên mịn
+        moc_nho = (
+            (mask_loi > 0) & (~choi_nhe) &
+            (S < s_moc_max) &
+            (L >= 115) & (L <= 228) & (V < 228) &
+            (L_norm > 130) & (l_std >= 7.0) &
+            (np.abs(A - 128.0) < 13.0) &
+            (np.abs(B - 128.0) < 16.0)
+        )
+        mask_moc = moc_nho.astype(np.uint8) * 255
     else:
-        # Dâu tây & Nho: chủ yếu mốc trắng xám bông mịn (tránh bắt nhầm lá xanh của dâu/cuống nho)
-        moc_trang = (mask_loi > 0) & (~choi_sang) & (S < 45) & (L >= 140) & (V < 235)
-        mask_moc = moc_trang.astype(np.uint8) * 255
+        # Xoài: mốc trắng/xám bông quanh cuống hoặc vết nứt thối
+        moc_xoai = (
+            (mask_loi > 0) & (~choi_nhe) &
+            (S < 42) & (L >= 120) & (L <= 225) & (V < 228) &
+            (l_std >= 7.0) &
+            (np.abs(A - 128.0) < 13.0) &
+            (np.abs(B - 128.0) < 16.0)
+        )
+        mask_moc = moc_xoai.astype(np.uint8) * 255
 
     mask_moc = cv2.morphologyEx(
         mask_moc, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
@@ -649,29 +953,65 @@ def tao_mask_moc(anh, mask_qua, loai_qua=None):
 
 
 def tao_mask_vung_toi(anh, mask_qua, loai_qua=None):
+    """Phát hiện mảng tối/hoại tử đen đặc thù theo từng loại quả."""
     anh_hsv = cv2.cvtColor(anh, cv2.COLOR_BGR2HSV)
     anh_lab = cv2.cvtColor(anh, cv2.COLOR_BGR2LAB)
 
     loai_qua_norm = _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua)
-    mask_loi = _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm)
+    mask_loi = _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm, anh_hsv, anh_lab)
     stats = _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi)
     if stats is None:
         return np.zeros_like(mask_qua)
 
     kenh_v = anh_hsv[:, :, 2].astype(np.float32)
     kenh_l = anh_lab[:, :, 0].astype(np.float32)
-    v_ref, l_ref = stats["v_ref"], stats["l_ref"]
+    kenh_a = anh_lab[:, :, 1].astype(np.float32)
+
+    v_ref, l_ref, a_ref = stats["v_ref"], stats["l_ref"], stats["a_ref"]
     L_norm = stats["L_norm"]
     blackhat = stats["blackhat"]
+    blackhat_smooth = stats["blackhat_smooth"]
+
+    open_size = 3
+    close_size = 9
 
     if loai_qua_norm == "grape":
-        # Nho tím/đen có độ sáng tự nhiên thấp -> chỉ bắt đốm sụt sáng cục bộ mạnh
-        toi_cuc_bo = (
-            ((L_norm < 96) | (blackhat > 28)) &
-            (kenh_v < v_ref * 0.72) &
-            (kenh_l < l_ref * 0.78)
+        is_green_grape = (stats["a_med"] < 126.0) and (stats["l_med"] > 75.0)
+        if is_green_grape:
+            mask_vung_toi = (
+                (mask_loi > 0) & (kenh_v >= 22) &
+                (L_norm < 102) & (kenh_v < v_ref * 0.66) & (kenh_l < l_ref * 0.72)
+            )
+        else:
+            # Nho tím/đen: đòi hỏi đồng thời sụt sáng cục bộ và đáp ứng Black-Hat mạnh
+            mask_vung_toi = (
+                (mask_loi > 0) & (kenh_v >= 24) &
+                (L_norm < 94) & (blackhat_smooth > 24) &
+                (kenh_v < v_ref * 0.65) & (kenh_l < l_ref * 0.72)
+            )
+        close_size = 5
+        open_size = 5
+    elif loai_qua_norm == "strawberry":
+        mask_vung_toi = (
+            (mask_loi > 0) &
+            (
+                ((L_norm < 98) & (kenh_v < v_ref * 0.65) & (kenh_l < l_ref * 0.70)) |
+                ((kenh_v < 60) & (L_norm < 110) & (kenh_a < a_ref - 15.0))
+            )
         )
-        mask_vung_toi = ((mask_loi > 0) & toi_cuc_bo).astype(np.uint8) * 255
+        close_size = 7
+        open_size = 5
+    elif loai_qua_norm == "mango":
+        # Đốm đen thán thư và mảng hoại tử trên xoài
+        mask_vung_toi = (
+            (mask_loi > 0) &
+            (
+                (((L_norm < 104) | (blackhat_smooth > 21)) & (kenh_v < v_ref * 0.72) & (kenh_l < l_ref * 0.80)) |
+                ((kenh_v < 68) & (L_norm < 116))
+            )
+        )
+        close_size = 7
+        open_size = 5
     else:
         toi_cuc_bo = (
             ((L_norm < 104) | (blackhat > 24)) &
@@ -679,14 +1019,15 @@ def tao_mask_vung_toi(anh, mask_qua, loai_qua=None):
             (kenh_l < l_ref * 0.85)
         )
         hoai_tu_den = (kenh_v < 72) & (L_norm < 115)
-        mask_vung_toi = ((mask_loi > 0) & (toi_cuc_bo | hoai_tu_den)).astype(np.uint8) * 255
+        mask_vung_toi = (mask_loi > 0) & (toi_cuc_bo | hoai_tu_den)
+        close_size = 5 if loai_qua_norm == "banana" else 9
 
-    close_size = 5 if loai_qua_norm in ("banana", "grape") else 9
+    mask_vung_toi = mask_vung_toi.astype(np.uint8) * 255
     mask_vung_toi = cv2.morphologyEx(
         mask_vung_toi, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_size, close_size))
     )
     mask_vung_toi = cv2.morphologyEx(
-        mask_vung_toi, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        mask_vung_toi, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_size, open_size))
     )
     return mask_vung_toi
 
@@ -739,8 +1080,11 @@ def xu_ly_anh_opencv(duong_dan, loai_qua=None, multi_fruit="auto"):
     mask_vung_toi = tao_mask_vung_toi(anh_xu_ly, mask_qua, loai_qua=loai_qua)
     mask_moc = tao_mask_moc(anh_xu_ly, mask_qua, loai_qua=loai_qua)
 
+    min_area_map = {"strawberry": 0.40, "mango": 0.25, "grape": 0.25}
+    min_pct = min_area_map.get(_normalize_fruit_key(loai_qua), 0.15)
+
     defect_raw = cv2.bitwise_or(cv2.bitwise_or(mask_mau, mask_vung_toi), mask_moc)
-    contour_info = phan_tich_contour_vung_hong(defect_raw, mask_qua)
+    contour_info = phan_tich_contour_vung_hong(defect_raw, mask_qua, min_area_pct=min_pct)
 
     ty_le_mau = tinh_ty_le_mask(mask_mau, mask_qua)
     ty_le_vung_toi = tinh_ty_le_mask(mask_vung_toi, mask_qua)
@@ -767,9 +1111,10 @@ def analyze_opencv_features(
     rgb_image: Image.Image,
     max_size: int = None,
     fruit_hint: str = None,
-    multi_fruit="auto"
+    multi_fruit="auto",
+    allow_empty: bool = False,
 ):
-    """Phân tích định lượng bề mặt bằng OpenCV (tích hợp đơn quả & đa quả)."""
+    """Phân tích định lượng bề mặt bằng OpenCV (tích hợp đơn quả, đa quả và 6 loại quả)."""
     if max_size is None:
         max_size = 360 if multi_fruit is False else 440
 
@@ -778,7 +1123,31 @@ def analyze_opencv_features(
 
     anh_xu_ly = tien_xu_ly_anh(img_bgr_raw, kich_thuoc=max_size)
     h, w = anh_xu_ly.shape[:2]
-    danh_sach_mask = phan_doan_nhieu_qua(anh_xu_ly, multi_fruit=multi_fruit)
+    danh_sach_mask = phan_doan_nhieu_qua(
+        anh_xu_ly,
+        multi_fruit=multi_fruit,
+        allow_empty=allow_empty,
+    )
+
+    if not danh_sach_mask:
+        return {
+            "brown_ratio": 0.0,
+            "dark_ratio": 0.0,
+            "mold_ratio": 0.0,
+            "total_defect_ratio": 0.0,
+            "max_defect_ratio": 0.0,
+            "num_defects": 0,
+            "surface_score": 0,
+            "mean_sat": 0.0,
+            "std_hue": 0.0,
+            "fruit_count": 0,
+            "per_fruit": [],
+            "visual_analysis": _tao_anh_canh_bao_khong_qua(rgb_image),
+        }
+
+    fruit_key_norm = _normalize_fruit_key(fruit_hint)
+    min_area_map = {"strawberry": 0.40, "mango": 0.25, "grape": 0.25}
+    min_pct = min_area_map.get(fruit_key_norm, 0.15)
 
     mask_tong = np.zeros((h, w), dtype=np.uint8)
     defect_tong = np.zeros((h, w), dtype=np.uint8)
@@ -800,7 +1169,7 @@ def analyze_opencv_features(
         mask_moc = tao_mask_moc(anh_roi, mask_roi, loai_qua=fruit_hint)
 
         defect_raw = cv2.bitwise_or(cv2.bitwise_or(mask_mau, mask_vung_toi), mask_moc)
-        contour_info = phan_tich_contour_vung_hong(defect_raw, mask_roi)
+        contour_info = phan_tich_contour_vung_hong(defect_raw, mask_roi, min_area_pct=min_pct)
         defect_clean = contour_info["clean_mask"]
 
         defect_tong[y1:y2, x1:x2] = cv2.bitwise_or(defect_tong[y1:y2, x1:x2], defect_clean)
@@ -927,7 +1296,7 @@ def analyze_opencv_features(
 
 
 # =========================================================
-# PHẦN 3: PHÂN TÍCH TỔNG HỢP HYBRID AI (EFFICIENTNETV2B0 + OPENCV)
+# PHẦN 4: PHÂN TÍCH TỔNG HỢP HYBRID AI (EFFICIENTNETV2B0 + OPENCV)
 # =========================================================
 def analyze_fruit_image(
     image: Image.Image,
@@ -936,23 +1305,37 @@ def analyze_fruit_image(
     device,
     fruit_type: str = "Tự động nhận diện",
     strict: bool = False,
-    multi_fruit="auto"
+    multi_fruit="auto",
 ):
     """
     Hybrid AI:
-    1) Chạy EfficientNetV2B0 (TTA 4 góc) để nhận diện chính xác loại quả & xác suất tươi/hỏng.
-    2) Truyền đúng loại quả vào nhánh OpenCV (GrabCut + HSV/LAB + Contour) để đo vùng thâm/mốc.
-    3) Tổng hợp 70% Deep Learning + 30% OpenCV Surface Score.
+    1) Kiểm tra ảnh rỗng / đơn sắc / không hợp lệ -> báo 'Không nhận dc ảnh'.
+    2) Chạy EfficientNetV2B0 (TTA 4 góc) để nhận diện loại quả & xác suất tươi/hỏng.
+    3) Truyền đúng loại quả vào nhánh OpenCV (GrabCut + HSV/LAB + Contour) để đo vùng thâm/mốc.
+       Nếu OpenCV không tìm thấy quả nào hoặc độ tin cậy quá thấp -> báo 'Không nhận dc ảnh'.
+    4) Tổng hợp 70% Deep Learning + 30% OpenCV Surface Score.
     """
+    if image is None:
+        return _tao_ket_qua_khong_nhan_duoc_anh(None, "Không có dữ liệu ảnh đầu vào.")
+
     rgb_image = image.convert("RGB")
+
+    # 0. Kiểm tra ảnh rỗng / toàn trắng / toàn đen / quá nhỏ
+    is_empty, empty_reason = _kiem_tra_anh_rong(rgb_image)
+    if is_empty:
+        return _tao_ket_qua_khong_nhan_duoc_anh(rgb_image, empty_reason)
+
     class_names = preprocess if isinstance(preprocess, (list, tuple)) else DEFAULT_CLASS_NAMES
 
     # 1. Suy luận Deep Learning bằng EfficientNetV2B0 (TTA 4 góc)
     probs = _predict_probs_tta(model, rgb_image)
+    raw_max_prob_pct = float(np.max(probs)) * 100.0
+    norm_entropy = _tinh_entropy_chuan_hoa(probs)
 
     top3_idx = np.argsort(probs)[::-1][:3]
     top3 = [(class_names[int(i)], round(float(probs[int(i)]) * 100.0, 1)) for i in top3_idx]
 
+    # Xác định loại quả từ mô hình (hoặc từ lựa chọn thủ công)
     fresh_total = sum(float(probs[i]) for i, c in enumerate(class_names) if c.lower().startswith("fresh")) * 100.0
     rotten_total = sum(float(probs[i]) for i, c in enumerate(class_names) if c.lower().startswith("rotten")) * 100.0
 
@@ -994,7 +1377,6 @@ def analyze_fruit_image(
         is_fresh_pred = (status_raw == "Fresh")
         confidence = int(round(float(probs[pred_idx]) * 100.0))
 
-        # Tính xác suất tươi riêng trên đúng cặp Fresh/Rotten của quả nhận diện được
         idx_f = next(
             (i for i, c in enumerate(class_names)
              if c.lower().startswith("fresh") and _normalize_fruit_key(c) == fruit_key),
@@ -1014,17 +1396,63 @@ def analyze_fruit_image(
             ai_fresh_score = fresh_total if is_fresh_pred else max(0.0, 100.0 - rotten_total)
             rotten_prob = rotten_total
 
+    # Kiểm tra nhanh ảnh ngoài phân bố (AI quá mơ hồ)
+    if (
+        status_raw == "Other"
+        or raw_max_prob_pct < NO_FRUIT_MIN_CONF_PCT
+        or norm_entropy > NO_FRUIT_MAX_ENTROPY
+    ):
+        return _tao_ket_qua_khong_nhan_duoc_anh(
+            rgb_image,
+            reason="Không tìm thấy hoa quả rõ ràng hoặc ảnh không thuộc 6 loại quả hỗ trợ.",
+            raw_label=raw_label,
+            top3=top3,
+            confidence=int(round(raw_max_prob_pct)),
+        )
+
+    # 2. Phân tích định lượng bề mặt bằng OpenCV (cho phép trả về 0 quả)
+    cv_stats = analyze_opencv_features(
+        rgb_image,
+        fruit_hint=fruit_key,
+        multi_fruit=multi_fruit,
+        allow_empty=True,
+    )
+
+    # Nếu OpenCV không phát hiện được quả hợp lệ nào:
+    # - Với ảnh có độ tin cậy rất cao (>= 85%), vẫn giữ dự phòng phân tích toàn khung
+    #   (tránh từ chối nhầm ảnh chụp quá cận cảnh quả).
+    # - Còn lại trả về 'Không nhận dc ảnh'.
+    if cv_stats["fruit_count"] == 0:
+        if raw_max_prob_pct < 85.0:
+            return _tao_ket_qua_khong_nhan_duoc_anh(
+                rgb_image,
+                reason="Không phát hiện được đối tượng quả nào trong ảnh.",
+                raw_label=raw_label,
+                top3=top3,
+                confidence=int(round(raw_max_prob_pct)),
+            )
+        cv_stats = analyze_opencv_features(
+            rgb_image,
+            fruit_hint=fruit_key,
+            multi_fruit=multi_fruit,
+            allow_empty=False,
+        )
+
+    # Lọc thêm ảnh trắng đen/tài liệu có độ bão hòa rất thấp nhưng softmax lỡ tự tin vừa phải
+    if cv_stats["mean_sat"] < 22.0 and raw_max_prob_pct < 70.0:
+        return _tao_ket_qua_khong_nhan_duoc_anh(
+            rgb_image,
+            reason="Ảnh thiếu sắc tố đặc trưng của hoa quả (có thể là tài liệu hoặc ảnh xám).",
+            raw_label=raw_label,
+            top3=top3,
+            confidence=int(round(raw_max_prob_pct)),
+        )
+
     detected_fruit = FRUIT_DISPLAY_MAP.get(
         fruit_key,
         fruit_type if fruit_type != "Tự động nhận diện" else f"❓ {raw_label}"
     )
 
-    # 2. Phân tích định lượng bề mặt bằng OpenCV (truyền đúng loại quả vừa nhận diện)
-    cv_stats = analyze_opencv_features(
-        rgb_image,
-        fruit_hint=fruit_key,
-        multi_fruit=multi_fruit
-    )
     brown_ratio = cv_stats["brown_ratio"]
     dark_ratio = cv_stats["dark_ratio"]
     mold_ratio = cv_stats["mold_ratio"]
@@ -1069,7 +1497,7 @@ def analyze_fruit_image(
         "brown_ratio": brown_ratio,
         "dark_ratio": dark_ratio,
         "mold_ratio": mold_ratio,
-        "total_defect_ratio":total_defect_ratio,
+        "total_defect_ratio": total_defect_ratio,
         "max_defect_ratio": max_defect_ratio,
         "num_defects": num_defects,
         "fruit_count": fruit_count,
@@ -1080,13 +1508,7 @@ def analyze_fruit_image(
     # 4. Phân tầng quyết định cuối cùng & tư vấn theo đúng loại quả
     meta = FRUIT_ADVICE_MAP.get(fruit_key)
 
-    if status_raw == "Other" or confidence < 50:
-        status = "Cần kiểm tra"
-        is_fresh = False
-        preservation = "Không xác định"
-        advice = "Ảnh có độ tự tin thấp hoặc không thuộc 6 loại quả mô hình đã học (Táo, Chuối, Nho, Xoài, Cam, Dâu tây)."
-        culinary = "Vui lòng chụp rõ quả hơn dưới ánh sáng đều và thử lại."
-    elif is_fresh_pred and confidence >= conf_threshold and brown_ratio < brown_limit and mold_ratio < mold_limit:
+    if is_fresh_pred and confidence >= conf_threshold and brown_ratio < brown_limit and mold_ratio < mold_limit:
         status = "Tươi"
         is_fresh = True
         preservation = meta["fresh_preserve"] if meta else "5 - 7 ngày (Ngăn mát 2°C – 4°C)"
