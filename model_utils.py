@@ -1,74 +1,217 @@
 import os
+import json
+import urllib.request
+
 import cv2
 import numpy as np
 from PIL import Image
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from torchvision import models, transforms
+import tensorflow as tf
 
-MODEL_PATH = "model.pth"
+# =========================================================
+# CẤU HÌNH ĐƯỜNG DẪN MODEL & NHÃN (EFFICIENTNETV2B0 - 12 LỚP)
+# =========================================================
+MODEL_CANDIDATES = [
+    os.path.join("models", "fruit_model_inference.keras"),
+    os.path.join("models", "fruit_efficientnetv2_best.keras"),
+    "fruit_model_inference.keras",
+    "fruit_efficientnetv2_best.keras",
+]
+LABEL_CANDIDATES = [
+    os.path.join("models", "class_names.json"),
+    "class_names.json",
+]
 
-MODEL_CLASSES = [
-    "freshapples",
-    "freshbanana",
-    "freshoranges",
-    "rottenapples",
-    "rottenbanana",
-    "rottenoranges",
+# Nếu bạn lưu model trên GitHub Releases (repo Public), dán link tải vào 2 dòng dưới.
+# Nếu đã đẩy thẳng file vào thư mục models/ bằng git push thì để trống "".
+MODEL_URL = ""
+LABELS_URL = ""
+
+IMG_SIZE = (224, 224)
+
+DEFAULT_CLASS_NAMES = [
+    "FreshApple", "FreshBanana", "FreshGrape",
+    "FreshMango", "FreshOrange", "FreshStrawberry",
+    "RottenApple", "RottenBanana", "RottenGrape",
+    "RottenMango", "RottenOrange", "RottenStrawberry",
 ]
 
 FRUIT_DISPLAY_MAP = {
-    "apples": "🍎 Táo",
+    "apple": "🍎 Táo",
     "banana": "🍌 Chuối",
-    "oranges": "🍊 Cam / Quýt",
+    "grape": "🍇 Nho",
+    "mango": "🥭 Xoài",
+    "orange": "🍊 Cam / Quýt",
+    "strawberry": "🍓 Dâu tây",
+}
+
+UI_TO_KEY_MAP = {v: k for k, v in FRUIT_DISPLAY_MAP.items()}
+
+FRUIT_ADVICE_MAP = {
+    "apple": {
+        "fresh_preserve": "2 – 4 tuần (Ngăn mát 1°C – 4°C)",
+        "warn_preserve": "1 – 2 ngày (Ưu tiên dùng sớm)",
+        "rotten_preserve": "Dùng ngay phần lành / Loại bỏ phần hỏng",
+        "fresh_advice": "Táo đạt độ tươi chuẩn, vỏ căng. Nên bọc giấy hoặc để ngăn rau quả riêng vì táo tiết khí ethylene làm chín nhanh các quả khác.",
+        "warn_advice": "Vỏ bắt đầu có dấu hiệu thâm nhẹ hoặc chín kỹ. Nên kiểm tra độ cứng bằng tay và gọt vỏ dùng sớm.",
+        "rotten_advice": "Phát hiện vùng thâm nhũn rõ rệt trên táo. Cần cắt bỏ hoàn toàn phần hư hoặc loại bỏ để tránh lây mốc sang quả khác.",
+        "fresh_culinary": "Ăn tươi trực tiếp, làm salad táo, ép nước hoặc ăn kèm bơ đậu phộng.",
+        "warn_culinary": "Gọt vỏ nấu sốt táo, sên mứt táo hoặc làm bánh táo nướng quế.",
+        "rotten_culinary": "Không khuyến nghị chế biến nếu thịt quả đã nhũn, có mùi lên men.",
+    },
+    "banana": {
+        "fresh_preserve": "3 – 5 ngày (Nhiệt độ phòng 18°C – 22°C)",
+        "warn_preserve": "1 – 2 ngày (Chín kỹ)",
+        "rotten_preserve": "Dùng ngay phần lành / Loại bỏ nếu đã lên men",
+        "fresh_advice": "Chuối tươi đều màu. Bọc màng bọc thực phẩm quanh phần cuống nải để làm chậm quá trình thâm vỏ.",
+        "warn_advice": "Chuối đã chín ngọt và có đốm nâu trên vỏ. Nên ăn trong 1–2 ngày hoặc bóc vỏ cấp đông.",
+        "rotten_advice": "Vỏ thâm đen diện rộng hoặc dập nát. Kiểm tra kỹ mùi chua và độ nhũn của thịt quả trước khi dùng.",
+        "fresh_culinary": "Ăn trực tiếp, trộn yến mạch sữa chua hoặc làm sinh tố.",
+        "warn_culinary": "Rất hợp làm bánh chuối nướng (banana bread), kem chuối hoặc sinh tố chuối cacao.",
+        "rotten_culinary": "Không nên sử dụng nếu thịt quả đã chảy nước hoặc có mùi rượu lên men.",
+    },
+    "grape": {
+        "fresh_preserve": "5 – 7 ngày (Ngăn mát 0°C – 4°C)",
+        "warn_preserve": "1 – 2 ngày (Lọc bỏ quả mềm)",
+        "rotten_preserve": "Loại bỏ quả hỏng ngay để tránh lan cả chùm",
+        "fresh_advice": "Nho còn căng mọng. Không rửa trước khi cất tủ lạnh; giữ nguyên chùm trong hộp thoáng khí có lót giấy thấm.",
+        "warn_advice": "Một số quả có dấu hiệu nhăn hoặc nứt nhẹ. Hãy tách bỏ quả mềm và rửa ăn sớm phần còn chắc.",
+        "rotten_advice": "Phát hiện dấu hiệu dập nhũn hoặc mốc trắng trên chùm nho. Nên loại bỏ phần hỏng để đảm bảo an toàn.",
+        "fresh_culinary": "Rửa sạch ăn tươi, trộn salad trái cây hoặc cấp đông ăn như kẹo lạnh.",
+        "warn_culinary": "Lọc những quả còn nguyên vẹn để ép nước hoặc nấu siro nho.",
+        "rotten_culinary": "Không khuyến nghị chế biến thực phẩm nếu đã xuất hiện mốc hoặc mùi chua.",
+    },
+    "mango": {
+        "fresh_preserve": "4 – 6 ngày (Nhiệt độ phòng đến khi chín, sau đó ngăn mát)",
+        "warn_preserve": "1 – 2 ngày trong ngăn mát",
+        "rotten_preserve": "Cắt bỏ vùng hỏng / Không tiếp tục bảo quản",
+        "fresh_advice": "Xoài tươi đẹp. Để nơi thoáng mát cho chín tự nhiên rồi mới chuyển vào ngăn mát tủ lạnh.",
+        "warn_advice": "Xoài đã chín kỹ, dễ thâm ở đầu cuống. Nên cắt ăn sớm hoặc cấp đông phần thịt quả.",
+        "rotten_advice": "Vỏ có mảng thâm đen/nhũn lớn. Kiểm tra kỹ phần thịt bên trong, bỏ ngay nếu có dấu hiệu úng hoặc mùi lạ.",
+        "fresh_culinary": "Ăn tươi, làm xôi xoài, xoài dầm hoặc gỏi xoài.",
+        "warn_culinary": "Xay sinh tố xoài, làm kem xoài, panna cotta hoặc chè xoài.",
+        "rotten_culinary": "Không khuyến nghị chế biến nếu thịt quả đã thâm đen và chảy nước.",
+    },
+    "orange": {
+        "fresh_preserve": "1 – 2 tuần (Ngăn mát 4°C – 7°C)",
+        "warn_preserve": "2 – 3 ngày (Ưu tiên vắt nước)",
+        "rotten_preserve": "Cách ly và loại bỏ ngay để tránh lây bào tử mốc",
+        "fresh_advice": "Cam/quýt còn tươi sáng. Để trong túi lưới hoặc khay thoáng khí ở ngăn mát, tránh bọc túi nilon kín gây đọng nước.",
+        "warn_advice": "Vỏ bắt đầu héo hoặc có đốm sậm nhẹ. Nên ưu tiên vắt lấy nước dùng sớm.",
+        "rotten_advice": "Cam hỏng rất dễ sinh mốc xanh/trắng và lây nhanh sang các quả xung quanh. Cần loại bỏ ngay.",
+        "fresh_culinary": "Vắt nước cam tươi, ăn múi trực tiếp hoặc làm salad cam.",
+        "warn_culinary": "Vắt nước uống ngay nếu ruột bên trong vẫn còn thơm, không bị đắng.",
+        "rotten_culinary": "Không khuyến nghị sử dụng khi vỏ đã xuất hiện nấm mốc.",
+    },
+    "strawberry": {
+        "fresh_preserve": "3 – 5 ngày (Ngăn mát 2°C – 4°C)",
+        "warn_preserve": "Trong ngày (Cần dùng ngay)",
+        "rotten_preserve": "Loại bỏ ngay quả nhũn/mốc",
+        "fresh_advice": "Dâu tây đỏ mọng, tươi tốt. Không rửa trước khi cất; xếp 1 lớp trong hộp có lót khăn giấy khô hút ẩm.",
+        "warn_advice": "Dâu tây rất nhạy cảm với độ ẩm, hãy lọc bỏ quả dập nhẹ và rửa ăn ngay trong ngày.",
+        "rotten_advice": "Phát hiện dấu hiệu dập nhũn hoặc mốc trắng trên dâu tây. Nấm mốc dễ thấm sâu vào thịt quả mềm, nên bỏ.",
+        "fresh_culinary": "Ăn tươi, trộn sữa chua Hy Lạp, trang trí bánh hoặc làm sinh tố.",
+        "warn_culinary": "Cắt bỏ phần dập nhẹ, sên mứt dâu tây hoặc nấu siro dâu.",
+        "rotten_culinary": "Không khuyến nghị chế biến thực phẩm khi dâu đã nhũn hoặc mốc.",
+    },
 }
 
 
 # =========================================================
-# PHẦN 1: MÔ HÌNH DEEP LEARNING (GIỮ NGUYÊN LOGIC BAN ĐẦU)
+# PHẦN 1: MÔ HÌNH DEEP LEARNING (EFFICIENTNETV2B0 - TENSORFLOW/KERAS)
 # =========================================================
-def get_preprocess_transform():
-    return transforms.Compose([
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std=[0.229, 0.224, 0.225]
-        ),
-    ])
+def _download_if_missing(url: str, save_path: str):
+    if url and not os.path.exists(save_path):
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        urllib.request.urlretrieve(url, save_path)
+
+
+def _normalize_fruit_key(raw_name: str):
+    """Chuẩn hóa mọi biến thể tên quả (FreshApple, apples, 🍎 Táo...) về 1 trong 6 khóa chuẩn."""
+    if not raw_name:
+        return None
+    low = raw_name.lower()
+    if "apple" in low or "táo" in low:
+        return "apple"
+    if "banana" in low or "chuối" in low:
+        return "banana"
+    if "grape" in low or "nho" in low:
+        return "grape"
+    if "mango" in low or "xoài" in low:
+        return "mango"
+    if "orange" in low or "cam" in low or "quýt" in low:
+        return "orange"
+    if "strawberry" in low or "dâu" in low:
+        return "strawberry"
+    return None
+
+
+def _parse_class_label(label: str):
+    low = label.lower()
+    if low.startswith("fresh"):
+        return "Fresh", _normalize_fruit_key(label[5:]) or label[5:]
+    if low.startswith("rotten"):
+        return "Rotten", _normalize_fruit_key(label[6:]) or label[6:]
+    return "Other", label
 
 
 def load_freshness_model(device=None):
-    if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    """
+    Nạp mô hình EfficientNetV2B0 (.keras) và danh sách nhãn (class_names.json).
+    Trả về tuple 3 phần tử (model, class_names, device_name) để tương thích hoàn toàn với app.py.
+    """
+    model_path = next((p for p in MODEL_CANDIDATES if os.path.exists(p)), None)
 
-    if not os.path.exists(MODEL_PATH):
+    if model_path is None and MODEL_URL:
+        target_path = MODEL_CANDIDATES[0]
+        _download_if_missing(MODEL_URL, target_path)
+        model_path = target_path
+
+    if model_path is None or not os.path.exists(model_path):
         raise FileNotFoundError(
-            f"Không tìm thấy file {MODEL_PATH}. Hãy đảm bảo file model.pth nằm cùng thư mục với app.py!"
+            "Không tìm thấy file model `.keras` trong thư mục `models/` "
+            "(`fruit_model_inference.keras` hoặc `fruit_efficientnetv2_best.keras`). "
+            "Hãy đẩy file model vào `models/` hoặc điền link GitHub Releases vào `MODEL_URL` trong `model_utils.py`."
         )
 
-    try:
-        checkpoint = torch.load(MODEL_PATH, map_location=device, weights_only=True)
-    except Exception:
-        checkpoint = torch.load(MODEL_PATH, map_location=device)
+    labels_path = next((p for p in LABEL_CANDIDATES if os.path.exists(p)), None)
+    if labels_path is None and LABELS_URL:
+        target_labels = LABEL_CANDIDATES[0]
+        _download_if_missing(LABELS_URL, target_labels)
+        labels_path = target_labels
 
-    if isinstance(checkpoint, dict):
-        model = models.mobilenet_v3_large(weights=None)
-        in_features = model.classifier[3].in_features
-        model.classifier[3] = nn.Linear(in_features, len(MODEL_CLASSES))
-        model.load_state_dict(checkpoint)
+    if labels_path and os.path.exists(labels_path):
+        with open(labels_path, "r", encoding="utf-8") as f:
+            class_names = json.load(f)
     else:
-        model = checkpoint
+        class_names = list(DEFAULT_CLASS_NAMES)
 
-    model.to(device)
-    model.eval()
-    preprocess = get_preprocess_transform()
-    return model, preprocess, device
+    model = tf.keras.models.load_model(model_path, compile=False)
+    gpus = tf.config.list_physical_devices("GPU")
+    device_name = "GPU" if gpus else "CPU"
+    return model, class_names, device_name
+
+
+def _predict_probs_tta(model, rgb_image: Image.Image) -> np.ndarray:
+    """
+    Suy luận bằng EfficientNetV2B0 với TTA 4 góc lật.
+    Lưu ý: Giữ nguyên pixel trong dải [0, 255] vì model đã bật include_preprocessing=True.
+    """
+    img_224 = rgb_image.resize(IMG_SIZE, Image.Resampling.BILINEAR)
+    arr = np.array(img_224, dtype=np.float32)
+
+    batch = np.stack([
+        arr,
+        np.fliplr(arr),
+        np.flipud(arr),
+        np.fliplr(np.flipud(arr)),
+    ], axis=0)
+
+    preds = model.predict(batch, verbose=0)
+    return np.mean(preds, axis=0)
 
 
 # =========================================================
-# PHẦN 2: PIPELINE XỬ LÝ ẢNH OPENCV NÂNG CẤP (ĐƠN QUẢ & ĐA QUẢ)
+# PHẦN 2: PIPELINE XỬ LÝ ẢNH OPENCV (GIỮ NGUYÊN + MỞ RỘNG 6 LOẠI QUẢ)
 # =========================================================
 def doc_anh(duong_dan):
     if not os.path.exists(duong_dan):
@@ -99,7 +242,6 @@ def _uoc_luong_khung_grabcut(anh_hsv, multi_fruit=False):
     else:
         rect_mac_dinh = (int(w * 0.08), int(h * 0.08), int(w * 0.84), int(h * 0.84))
 
-    # Trái cây thường có độ bão hòa (S) nổi bật hơn nền bàn/tường
     kenh_s = anh_hsv[:, :, 1]
     _, thresh_s = cv2.threshold(kenh_s, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     thresh_s = cv2.morphologyEx(thresh_s, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
@@ -204,7 +346,6 @@ def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
         mask_raw[nen_trang | nen_den] = 0
 
     if multi_fruit is False:
-        # Chế độ đơn quả: CLOSE trước để chống cắt lẹm vết thối sát mép, rồi OPEN khử nhiễu
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         mask_raw = cv2.morphologyEx(mask_raw, cv2.MORPH_CLOSE, kernel)
         mask_raw = cv2.morphologyEx(mask_raw, cv2.MORPH_OPEN, kernel)
@@ -218,7 +359,6 @@ def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
                 return [mask_one]
         return [np.ones((h, w), dtype=np.uint8) * 255]
 
-    # Chế độ đa quả / tự động: OPEN trước để cắt cầu nối nhiễu mảnh giữa các quả, rồi CLOSE nhẹ
     mask_raw = cv2.morphologyEx(
         mask_raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     )
@@ -246,7 +386,6 @@ def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
     valid_items = []
     for area, cnt in candidates:
         if multi_fruit == "auto":
-            # Trong chế độ auto, quả phụ phải đạt độ hợp lệ hình thái/màu sắc và không quá nhỏ so với quả chính
             rel_min = 0.12 if is_clean_bg else 0.22
             if area < max_area * rel_min:
                 continue
@@ -260,13 +399,11 @@ def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025):
         valid_items.append((y, x, cnt))
 
     if not valid_items:
-        # Dự phòng: luôn giữ lại ít nhất quả lớn nhất
         cnt_top = candidates[0][1]
         mask_one = np.zeros((h, w), dtype=np.uint8)
         cv2.drawContours(mask_one, [cnt_top], -1, 255, thickness=cv2.FILLED)
         return [mask_one]
 
-    # Sắp xếp tự nhiên theo hàng (trên -> dưới), trong mỗi hàng từ trái -> phải
     row_step = max(40, h // 4)
     valid_items.sort(key=lambda item: (item[0] // row_step, item[1]))
 
@@ -289,16 +426,11 @@ def phan_doan_qua(anh, multi_fruit="auto"):
 
 
 def _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua):
-    if loai_qua:
-        low = loai_qua.lower()
-        if "chuối" in low or "banana" in low:
-            return "banana"
-        if "cam" in low or "quýt" in low or "orange" in low:
-            return "oranges"
-        if "táo" in low or "apple" in low:
-            return "apples"
+    key = _normalize_fruit_key(loai_qua)
+    if key:
+        return key
 
-    # Tự ước lượng nhóm quả thuần bằng hình thái + màu sắc OpenCV
+    # Dự phòng: tự ước lượng nhóm quả thuần bằng hình thái + màu sắc OpenCV
     contours, _ = cv2.findContours(mask_qua, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     aspect_ratio = 1.0
     if contours:
@@ -311,7 +443,7 @@ def _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua):
     a_vals = anh_lab[:, :, 1][mask_qua > 0]
     b_vals = anh_lab[:, :, 2][mask_qua > 0]
     if len(h_vals) == 0:
-        return "apples"
+        return "apple"
 
     h_med = float(np.median(h_vals))
     a_ref = float(np.percentile(a_vals, 75))
@@ -320,12 +452,11 @@ def _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua):
     if aspect_ratio >= 1.65 or (18 <= h_med <= 35 and b_ref > 155 and a_ref < 145):
         return "banana"
     if 8 <= h_med <= 21 and a_ref > 142 and b_ref > 155:
-        return "oranges"
-    return "apples"
+        return "orange"
+    return "apple"
 
 
 def _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm):
-    # Co nhẹ viền ngoài 2-3px để bỏ bóng rìa và viền nền dính vào quả
     kernel_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     mask_loi = cv2.erode(mask_qua, kernel_erode, iterations=1)
     if np.count_nonzero(mask_loi) < 50:
@@ -356,7 +487,6 @@ def _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm):
 
 
 def _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi):
-    # Loại bỏ điểm phản quang / chói sáng đèn khi tính mốc vỏ khỏe mạnh
     choi_sang = (anh_hsv[:, :, 2] > 238) & (anh_hsv[:, :, 1] < 38)
     valid_mask = (mask_loi > 0) & (~choi_sang)
     if np.count_nonzero(valid_mask) < 30:
@@ -370,22 +500,18 @@ def _tinh_moc_vo_khoe_va_khong_gian_sang(anh_hsv, anh_lab, mask_loi):
     a_ref = float(np.percentile(anh_lab[:, :, 1][valid_mask], 75))
     b_ref = float(np.percentile(anh_lab[:, :, 2][valid_mask], 75))
 
-    # Tự co giãn kích thước kernel theo kích thước thực của từng quả
     _, _, bw, bh = cv2.boundingRect(mask_loi)
     k_ref = max(1, min(bw, bh))
     k_blur = max(15, min(51, int(k_ref * 0.35) | 1))
     k_bh = max(9, min(25, int(k_ref * 0.18) | 1))
 
-    # Lấp vùng nền bằng độ sáng trung vị của quả để tránh loang viền nền khi làm mờ
     L_raw = anh_lab[:, :, 0].astype(np.float32)
     l_med = float(np.median(L_raw[valid_mask]))
     L_filled = np.where(mask_loi > 0, L_raw, l_med).astype(np.float32)
 
-    # Chuẩn hóa độ sáng cục bộ để triệt tiêu bóng đổ 3D mượt trên bề mặt cong
     bg_illum = cv2.GaussianBlur(L_filled, (k_blur, k_blur), 0)
     L_norm = np.clip((L_filled / (bg_illum + 1e-5)) * 128.0, 0, 255).astype(np.float32)
 
-    # Morphological Black-Hat bắt đốm thâm cục bộ có độ tương phản rõ với vỏ xung quanh
     kernel_bh = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bh, k_bh))
     blackhat = cv2.morphologyEx(L_filled.astype(np.uint8), cv2.MORPH_BLACKHAT, kernel_bh)
 
@@ -431,7 +557,7 @@ def tao_mask_mau(anh, mask_qua, loai_qua=None):
             (S >= 35)
         )
         close_size = 5
-    elif loai_qua_norm == "oranges" or a_ref > 145:
+    elif loai_qua_norm == "orange" or (loai_qua_norm == "mango" and a_ref > 145):
         mask_mau = (
             (mask_loi > 0) &
             ((L_norm < 114) | (blackhat > 18)) &
@@ -441,7 +567,29 @@ def tao_mask_mau(anh, mask_qua, loai_qua=None):
             ((A < a_ref - 6) | (delta_ab > 20))
         )
         close_size = 9
+    elif loai_qua_norm == "grape":
+        # Nho (nhất là nho tím/đen): ưu tiên chênh lệch độ sáng cục bộ để tránh báo giả
+        mask_mau = (
+            (mask_loi > 0) &
+            ((L_norm < 102) | (blackhat > 24)) &
+            (V < v_ref * 0.76) &
+            (H >= 6) & (H <= 28) &
+            (S >= 35)
+        )
+        close_size = 5
+    elif loai_qua_norm == "strawberry":
+        # Dâu tây: loại trừ đài lá xanh (H 35..85), chỉ bắt vùng nâu sậm / thâm nhũn
+        mask_mau = (
+            (mask_loi > 0) &
+            ((L_norm < 106) | (blackhat > 22)) &
+            (V < v_ref * 0.75) &
+            (L < l_ref * 0.82) &
+            ((H <= 24) | (H >= 165)) &
+            (S >= 30)
+        )
+        close_size = 7
     else:
+        # Táo & Xoài vàng/xanh
         mask_mau = (
             (mask_loi > 0) &
             ((L_norm < 112) | (blackhat > 18)) &
@@ -463,12 +611,12 @@ def tao_mask_mau(anh, mask_qua, loai_qua=None):
 
 
 def tao_mask_moc(anh, mask_qua, loai_qua=None):
-    """Phát hiện nấm mốc trắng phấn / mốc xanh lục (đặc trưng hư hỏng của cam/quýt)."""
+    """Phát hiện nấm mốc trắng phấn / mốc xanh lục (đặc trưng của Cam, Dâu tây, Nho)."""
     anh_hsv = cv2.cvtColor(anh, cv2.COLOR_BGR2HSV)
     anh_lab = cv2.cvtColor(anh, cv2.COLOR_BGR2LAB)
 
     loai_qua_norm = _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua)
-    if loai_qua_norm != "oranges":
+    if loai_qua_norm not in ("orange", "strawberry", "grape"):
         return np.zeros_like(mask_qua)
 
     mask_loi = _tao_mask_phan_tich_loi(mask_qua, loai_qua_norm)
@@ -482,16 +630,15 @@ def tao_mask_moc(anh, mask_qua, loai_qua=None):
     L = anh_lab[:, :, 0].astype(np.float32)
     choi_sang = stats["choi_sang"]
 
-    moc_trang = (
-        (mask_loi > 0) & (~choi_sang) &
-        (S < 68) & (L >= 115) & (V < 238)
-    )
-    moc_xanh = (
-        (mask_loi > 0) &
-        (H >= 35) & (H <= 88) & (S >= 28) & (V >= 55)
-    )
+    if loai_qua_norm == "orange":
+        moc_trang = (mask_loi > 0) & (~choi_sang) & (S < 68) & (L >= 115) & (V < 238)
+        moc_xanh = (mask_loi > 0) & (H >= 35) & (H <= 88) & (S >= 28) & (V >= 55)
+        mask_moc = (moc_trang | moc_xanh).astype(np.uint8) * 255
+    else:
+        # Dâu tây & Nho: chủ yếu mốc trắng xám bông mịn (tránh bắt nhầm lá xanh của dâu/cuống nho)
+        moc_trang = (mask_loi > 0) & (~choi_sang) & (S < 45) & (L >= 140) & (V < 235)
+        mask_moc = moc_trang.astype(np.uint8) * 255
 
-    mask_moc = (moc_trang | moc_xanh).astype(np.uint8) * 255
     mask_moc = cv2.morphologyEx(
         mask_moc, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     )
@@ -517,16 +664,24 @@ def tao_mask_vung_toi(anh, mask_qua, loai_qua=None):
     L_norm = stats["L_norm"]
     blackhat = stats["blackhat"]
 
-    toi_cuc_bo = (
-        ((L_norm < 104) | (blackhat > 24)) &
-        (kenh_v < v_ref * 0.80) &
-        (kenh_l < l_ref * 0.85)
-    )
-    hoai_tu_den = (kenh_v < 72) & (L_norm < 115)
+    if loai_qua_norm == "grape":
+        # Nho tím/đen có độ sáng tự nhiên thấp -> chỉ bắt đốm sụt sáng cục bộ mạnh
+        toi_cuc_bo = (
+            ((L_norm < 96) | (blackhat > 28)) &
+            (kenh_v < v_ref * 0.72) &
+            (kenh_l < l_ref * 0.78)
+        )
+        mask_vung_toi = ((mask_loi > 0) & toi_cuc_bo).astype(np.uint8) * 255
+    else:
+        toi_cuc_bo = (
+            ((L_norm < 104) | (blackhat > 24)) &
+            (kenh_v < v_ref * 0.80) &
+            (kenh_l < l_ref * 0.85)
+        )
+        hoai_tu_den = (kenh_v < 72) & (L_norm < 115)
+        mask_vung_toi = ((mask_loi > 0) & (toi_cuc_bo | hoai_tu_den)).astype(np.uint8) * 255
 
-    mask_vung_toi = ((mask_loi > 0) & (toi_cuc_bo | hoai_tu_den)).astype(np.uint8) * 255
-
-    close_size = 5 if loai_qua_norm == "banana" else 9
+    close_size = 5 if loai_qua_norm in ("banana", "grape") else 9
     mask_vung_toi = cv2.morphologyEx(
         mask_vung_toi, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_size, close_size))
     )
@@ -614,13 +769,7 @@ def analyze_opencv_features(
     fruit_hint: str = None,
     multi_fruit="auto"
 ):
-    """
-    Phân tích định lượng bề mặt bằng OpenCV (tích hợp đơn quả & đa quả).
-    - multi_fruit="auto" (mặc định): 1 quả -> trực quan đánh số từng vết #1..#5;
-      từ 2 quả trở lên -> chấm từng ROI độc lập, đánh số Q1, Q2... và lấy điểm an toàn theo quả tệ nhất.
-    - multi_fruit=False: Ép chạy đơn quả (360px, nhanh).
-    - multi_fruit=True : Ép chạy đa quả (480px).
-    """
+    """Phân tích định lượng bề mặt bằng OpenCV (tích hợp đơn quả & đa quả)."""
     if max_size is None:
         max_size = 360 if multi_fruit is False else 440
 
@@ -666,7 +815,6 @@ def analyze_opencv_features(
         max_r = contour_info["max_defect_ratio"]
         n_def = contour_info["num_defects"]
 
-        # Phạt nặng vết dập tập trung lớn và nấm mốc hơn các đốm nhỏ rải rác
         penalty = (total_r * 1.4) + (max_r * 2.2) + (mold_r * 2.5)
         score_i = int(np.clip(round(100 - penalty), 5, 100))
 
@@ -690,7 +838,6 @@ def analyze_opencv_features(
             "num_defects": n_def,
         })
 
-    # Nguyên tắc an toàn (Worst-case): quả tệ nhất đại diện để không che giấu quả hỏng
     worst = min(per_fruit, key=lambda item: item["surface_score"])
     total_defects_all = sum(item["num_defects"] for item in per_fruit)
 
@@ -711,11 +858,9 @@ def analyze_opencv_features(
     overlay[defect_tong > 0] = [235, 35, 35]
     visual_analysis = cv2.addWeighted(base_vis, 0.58, overlay, 0.42, 0)
 
-    # Vẽ đường bao vàng quanh từng cụm vết hỏng
     cv2.drawContours(visual_analysis, all_defect_contours, -1, (255, 215, 0), 1)
 
     if len(per_fruit) == 1:
-        # Chế độ 1 quả: vẽ viền xanh lá quanh quả và đánh số tối đa 5 vết hỏng lớn nhất (#1..#5)
         cnts_one, _ = cv2.findContours(danh_sach_mask[0], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(visual_analysis, cnts_one, -1, (46, 204, 113), 2)
 
@@ -735,7 +880,6 @@ def analyze_opencv_features(
                     cv2.LINE_AA,
                 )
     else:
-        # Chế độ nhiều quả: viền đổi màu theo trạng thái từng quả & gắn nhãn Q1, Q2...
         for mask_i, info in zip(danh_sach_mask, per_fruit):
             score_i = info["surface_score"]
             if score_i >= 75:
@@ -783,7 +927,7 @@ def analyze_opencv_features(
 
 
 # =========================================================
-# PHẦN 3: PHÂN TÍCH TỔNG HỢP (GIỮ NGUYÊN LOGIC AI BAN ĐẦU)
+# PHẦN 3: PHÂN TÍCH TỔNG HỢP HYBRID AI (EFFICIENTNETV2B0 + OPENCV)
 # =========================================================
 def analyze_fruit_image(
     image: Image.Image,
@@ -794,13 +938,91 @@ def analyze_fruit_image(
     strict: bool = False,
     multi_fruit="auto"
 ):
+    """
+    Hybrid AI:
+    1) Chạy EfficientNetV2B0 (TTA 4 góc) để nhận diện chính xác loại quả & xác suất tươi/hỏng.
+    2) Truyền đúng loại quả vào nhánh OpenCV (GrabCut + HSV/LAB + Contour) để đo vùng thâm/mốc.
+    3) Tổng hợp 70% Deep Learning + 30% OpenCV Surface Score.
+    """
     rgb_image = image.convert("RGB")
+    class_names = preprocess if isinstance(preprocess, (list, tuple)) else DEFAULT_CLASS_NAMES
 
-    # 1. Phân tích định lượng bằng OpenCV nâng cấp (hỗ trợ đơn quả & đa quả)
-    fruit_hint = None if fruit_type == "Tự động nhận diện" else fruit_type
+    # 1. Suy luận Deep Learning bằng EfficientNetV2B0 (TTA 4 góc)
+    probs = _predict_probs_tta(model, rgb_image)
+
+    top3_idx = np.argsort(probs)[::-1][:3]
+    top3 = [(class_names[int(i)], round(float(probs[int(i)]) * 100.0, 1)) for i in top3_idx]
+
+    fresh_total = sum(float(probs[i]) for i, c in enumerate(class_names) if c.lower().startswith("fresh")) * 100.0
+    rotten_total = sum(float(probs[i]) for i, c in enumerate(class_names) if c.lower().startswith("rotten")) * 100.0
+
+    manual_key = _normalize_fruit_key(fruit_type) if fruit_type != "Tự động nhận diện" else None
+
+    if manual_key:
+        idx_f = next(
+            (i for i, c in enumerate(class_names)
+             if c.lower().startswith("fresh") and _normalize_fruit_key(c) == manual_key),
+            None
+        )
+        idx_r = next(
+            (i for i, c in enumerate(class_names)
+             if c.lower().startswith("rotten") and _normalize_fruit_key(c) == manual_key),
+            None
+        )
+        if idx_f is not None and idx_r is not None:
+            pf, pr = float(probs[idx_f]), float(probs[idx_r])
+            pair_sum = pf + pr + 1e-8
+            is_fresh_pred = pf >= pr
+            status_raw = "Fresh" if is_fresh_pred else "Rotten"
+            raw_label = class_names[idx_f if is_fresh_pred else idx_r]
+            fruit_key = manual_key
+            confidence = int(round(max(pf, pr) / pair_sum * 100.0))
+            ai_fresh_score = (pf / pair_sum) * 100.0
+            rotten_prob = (pr / pair_sum) * 100.0
+        else:
+            pred_idx = int(np.argmax(probs))
+            raw_label = class_names[pred_idx]
+            status_raw, fruit_key = _parse_class_label(raw_label)
+            is_fresh_pred = (status_raw == "Fresh")
+            confidence = int(round(float(probs[pred_idx]) * 100.0))
+            ai_fresh_score = fresh_total if is_fresh_pred else max(0.0, 100.0 - rotten_total)
+            rotten_prob = rotten_total
+    else:
+        pred_idx = int(np.argmax(probs))
+        raw_label = class_names[pred_idx]
+        status_raw, fruit_key = _parse_class_label(raw_label)
+        is_fresh_pred = (status_raw == "Fresh")
+        confidence = int(round(float(probs[pred_idx]) * 100.0))
+
+        # Tính xác suất tươi riêng trên đúng cặp Fresh/Rotten của quả nhận diện được
+        idx_f = next(
+            (i for i, c in enumerate(class_names)
+             if c.lower().startswith("fresh") and _normalize_fruit_key(c) == fruit_key),
+            None
+        )
+        idx_r = next(
+            (i for i, c in enumerate(class_names)
+             if c.lower().startswith("rotten") and _normalize_fruit_key(c) == fruit_key),
+            None
+        )
+        if idx_f is not None and idx_r is not None:
+            pf, pr = float(probs[idx_f]), float(probs[idx_r])
+            pair_sum = pf + pr + 1e-8
+            ai_fresh_score = (pf / pair_sum) * 100.0
+            rotten_prob = (pr / pair_sum) * 100.0
+        else:
+            ai_fresh_score = fresh_total if is_fresh_pred else max(0.0, 100.0 - rotten_total)
+            rotten_prob = rotten_total
+
+    detected_fruit = FRUIT_DISPLAY_MAP.get(
+        fruit_key,
+        fruit_type if fruit_type != "Tự động nhận diện" else f"❓ {raw_label}"
+    )
+
+    # 2. Phân tích định lượng bề mặt bằng OpenCV (truyền đúng loại quả vừa nhận diện)
     cv_stats = analyze_opencv_features(
         rgb_image,
-        fruit_hint=fruit_hint,
+        fruit_hint=fruit_key,
         multi_fruit=multi_fruit
     )
     brown_ratio = cv_stats["brown_ratio"]
@@ -813,33 +1035,12 @@ def analyze_fruit_image(
     fruit_count = cv_stats["fruit_count"]
     per_fruit = cv_stats["per_fruit"]
 
-    # 2. Suy luận Deep Learning (MobileNetV3 - giữ nguyên logic ban đầu)
-    input_tensor = preprocess(rgb_image).unsqueeze(0).to(device)
-    with torch.no_grad():
-        outputs = model(input_tensor)
-        probs = F.softmax(outputs, dim=1).squeeze(0)
-
-    fresh_prob = float(probs[0] + probs[1] + probs[2]) * 100
-    rotten_prob = float(probs[3] + probs[4] + probs[5]) * 100
-
-    conf_tensor, pred_idx = torch.max(probs, 0)
-    raw_label = MODEL_CLASSES[pred_idx.item()]
-    confidence = int(round(conf_tensor.item() * 100))
-    is_fresh_pred = raw_label.startswith("fresh")
-
-    detected_fruit = fruit_type
-    if fruit_type == "Tự động nhận diện":
-        for key, display_name in FRUIT_DISPLAY_MAP.items():
-            if key in raw_label:
-                detected_fruit = display_name
-                break
-
-    # Điểm Độ Tươi Tổng Hợp (70% Deep Learning + 30% OpenCV Surface Score)
-    ai_fresh_score = fresh_prob if is_fresh_pred else max(0.0, 100.0 - rotten_prob)
-    freshness_index = int(round(0.5 * ai_fresh_score + 0.5 * surface_score))
+    # 3. Điểm Độ Tươi Tổng Hợp: 70% EfficientNetV2B0 + 30% OpenCV Surface Score
+    freshness_index = int(np.clip(round(0.70 * ai_fresh_score + 0.30 * surface_score), 1, 100))
 
     conf_threshold = 85 if strict else 65
     brown_limit = 14.0 if strict else 22.0
+    mold_limit = 3.0 if strict else 6.0
 
     # Đánh giá sắc tố & bề mặt chi tiết
     if cv_stats["mean_sat"] >= 110 and brown_ratio < 10:
@@ -858,6 +1059,7 @@ def analyze_fruit_image(
 
     base_result = {
         "raw_label": raw_label,
+        "top3": top3,
         "fruit": detected_fruit,
         "confidence": confidence,
         "freshness_index": freshness_index,
@@ -867,39 +1069,4 @@ def analyze_fruit_image(
         "brown_ratio": brown_ratio,
         "dark_ratio": dark_ratio,
         "mold_ratio": mold_ratio,
-        "total_defect_ratio": total_defect_ratio,
-        "max_defect_ratio": max_defect_ratio,
-        "num_defects": num_defects,
-        "fruit_count": fruit_count,
-        "per_fruit": per_fruit,
-        "visual_analysis": cv_stats["visual_analysis"],
-    }
-
-    # Phân tầng quyết định cuối cùng (giữ nguyên logic ban đầu)
-    if is_fresh_pred and confidence >= conf_threshold and brown_ratio < brown_limit:
-        return {
-            **base_result,
-            "status": "Tươi",
-            "is_fresh": True,
-            "preservation": "5 - 7 ngày (Ngăn mát 2°C – 4°C)",
-            "advice": "Hoa quả đạt độ tươi chuẩn, vỏ căng và tỷ lệ vùng sẫm màu thấp. Nên bảo quản trong ngăn mát hoặc nơi thoáng khí để duy trì độ giòn ngọt.",
-            "culinary": "Thưởng thức tươi trực tiếp, làm salad trái cây hoặc ép lạnh để giữ tối đa vitamin."
-        }
-    elif is_fresh_pred or (freshness_index >= 48 and rotten_prob < 75):
-        return {
-            **base_result,
-            "status": "Cần kiểm tra",
-            "is_fresh": False,
-            "preservation": "1 - 3 ngày (Ưu tiên dùng sớm)",
-            "advice": f"Phát hiện {brown_ratio}% diện tích vỏ sẫm màu hoặc độ chín đã cao. Hãy kiểm tra độ đàn hồi bằng tay và ưu tiên sử dụng trong 1–2 ngày tới.",
-            "culinary": "Rất thích hợp để xay sinh tố, làm sữa chua dầm, sinh tố yến mạch hoặc nướng bánh."
-        }
-    else:
-        return {
-            **base_result,
-            "status": "Kém tươi",
-            "is_fresh": False,
-            "preservation": "Dùng ngay / Loại bỏ phần hỏng",
-            "advice": "Hệ thống phát hiện dấu hiệu hư hỏng hoặc thâm nhũn rõ rệt. Cần cắt bỏ hoàn toàn vùng biến màu và kiểm tra mùi trước khi chế biến.",
-            "culinary": "Chỉ tận dụng phần thịt quả còn săn chắc để sên mứt, nấu sốt hoặc ủ phân hữu cơ nếu đã hỏng nặng."
-        }
+        "total_defect_ratio":
