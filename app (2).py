@@ -1,126 +1,19 @@
-import os
-import io
-import json
-import base64
-import hashlib
-import urllib.request
-from datetime import datetime
-
-import numpy as np
-import pandas as pd
 import streamlit as st
-import tensorflow as tf
-from PIL import Image, ImageDraw
+import pandas as pd
+from PIL import Image
+from datetime import datetime
+import hashlib
+import io
+import base64
 from openpyxl.drawing.image import Image as XLImage
+
+from model_utils import load_freshness_model, analyze_fruit_image
 
 st.set_page_config(
     page_title="FruitCheckAI - Healthy Bites",
     page_icon="🍎",
     layout="wide"
 )
-
-# =========================================================
-# CẤU HÌNH ĐƯỜNG DẪN MODEL & GITHUB RELEASES
-# =========================================================
-MODEL_DIR = "models"
-MODEL_CANDIDATES = [
-    os.path.join(MODEL_DIR, "fruit_model_inference.keras"),
-    os.path.join(MODEL_DIR, "fruit_efficientnetv2_best.keras"),
-]
-LABELS_PATH = os.path.join(MODEL_DIR, "class_names.json")
-
-# Nếu bạn lưu file model trên GitHub Releases (repo Public), dán link vào 2 biến dưới.
-# Nếu đã đẩy thẳng file vào thư mục models/ bằng git push thì để trống "" là được.
-MODEL_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/fruit_model_inference.keras"
-LABELS_URL = ""
-
-IMG_SIZE = (224, 224)
-
-# Danh sách 12 nhãn mặc định theo đúng thứ tự chữ cái của dataset1
-DEFAULT_CLASS_NAMES = [
-    "FreshApple", "FreshBanana", "FreshGrape",
-    "FreshMango", "FreshOrange", "FreshStrawberry",
-    "RottenApple", "RottenBanana", "RottenGrape",
-    "RottenMango", "RottenOrange", "RottenStrawberry",
-]
-
-# Ánh xạ tên lớp tiếng Anh -> Tiếng Việt & thông tin tư vấn
-FRUIT_META = {
-    "Apple": {
-        "vi": "🍎 Táo",
-        "fresh_preserve": "2 – 4 tuần (ngăn mát 1°C – 4°C)",
-        "warn_preserve": "1 – 2 ngày (nên dùng sớm)",
-        "rotten_preserve": "Không nên tiếp tục bảo quản",
-        "fresh_advice": "Bọc giấy báo hoặc để ngăn rau quả riêng để tránh khí ethylene làm chín nhanh quả khác.",
-        "warn_advice": "Kiểm tra kỹ vết thâm nhẹ, gọt bỏ phần mềm trước khi ăn.",
-        "rotten_advice": "Quả có dấu hiệu hư hỏng rõ rệt, nên loại bỏ để tránh lây mốc sang quả lành.",
-        "fresh_culinary": "Ăn tươi, làm salad táo, nước ép táo hoặc táo nướng quế.",
-        "warn_culinary": "Gọt vỏ nấu sốt táo, mứt táo hoặc làm bánh táo nướng.",
-        "rotten_culinary": "Không khuyến nghị chế biến thực phẩm.",
-    },
-    "Banana": {
-        "vi": "🍌 Chuối",
-        "fresh_preserve": "3 – 5 ngày (nhiệt độ phòng 18°C – 22°C)",
-        "warn_preserve": "1 – 2 ngày (chín kỹ)",
-        "rotten_preserve": "Không nên tiếp tục bảo quản",
-        "fresh_advice": "Bọc màng bọc thực phẩm quanh đầu cuống nải chuối để làm chậm quá trình thâm vỏ.",
-        "warn_advice": "Nên dùng trong ngày hoặc bóc vỏ cấp đông để làm sinh tố.",
-        "rotten_advice": "Quả có dấu hiệu dập nát hoặc lên men, không nên ăn sống.",
-        "fresh_culinary": "Ăn trực tiếp, trộn yến mạch, làm sinh tố chuối sữa chua.",
-        "warn_culinary": "Rất hợp làm bánh chuối nướng (banana bread), kem chuối hoặc sinh tố.",
-        "rotten_culinary": "Không khuyến nghị sử dụng nếu thịt quả đã chảy nước/có mùi chua.",
-    },
-    "Grape": {
-        "vi": "🍇 Nho",
-        "fresh_preserve": "5 – 7 ngày (ngăn mát 0°C – 4°C)",
-        "warn_preserve": "1 – 2 ngày (lọc bỏ quả mềm)",
-        "rotten_preserve": "Không nên tiếp tục bảo quản",
-        "fresh_advice": "Không rửa trước khi cất tủ lạnh; giữ nguyên chùm trong hộp thoáng khí có lót giấy thấm.",
-        "warn_advice": "Tách bỏ ngay các quả nhũn hoặc nứt vỏ để tránh lan sang cả chùm.",
-        "rotten_advice": "Nho dễ sinh mốc trắng và lên men nhanh, nên loại bỏ phần hỏng.",
-        "fresh_culinary": "Rửa sạch ăn tươi, trộn salad trái cây hoặc cấp đông ăn như kẹo lạnh.",
-        "warn_culinary": "Chọn các quả còn nguyên vẹn để ép nước hoặc nấu siro nho.",
-        "rotten_culinary": "Không khuyến nghị chế biến thực phẩm.",
-    },
-    "Mango": {
-        "vi": "🥭 Xoài",
-        "fresh_preserve": "4 – 6 ngày (nhiệt độ phòng đến khi chín, sau đó ngăn mát)",
-        "warn_preserve": "1 – 2 ngày trong ngăn mát",
-        "rotten_preserve": "Không nên tiếp tục bảo quản",
-        "fresh_advice": "Để nơi thoáng mát cho chín tự nhiên, khi chín mềm mới chuyển vào ngăn mát tủ lạnh.",
-        "warn_advice": "Xoài chín kỹ dễ thâm đầu cuống, nên cắt ăn sớm hoặc cấp đông.",
-        "rotten_advice": "Vỏ có vùng thâm đen/nhũn lớn, tránh sử dụng phần thịt bị úng hoặc có mùi lạ.",
-        "fresh_culinary": "Ăn tươi, làm xoài dầm, xôi xoài hoặc gỏi xoài.",
-        "warn_culinary": "Xay sinh tố xoài, làm kem xoài hoặc chè xoài.",
-        "rotten_culinary": "Không khuyến nghị chế biến thực phẩm.",
-    },
-    "Orange": {
-        "vi": "🍊 Cam / Quýt",
-        "fresh_preserve": "1 – 2 tuần (ngăn mát 4°C – 7°C)",
-        "warn_preserve": "2 – 3 ngày",
-        "rotten_preserve": "Không nên tiếp tục bảo quản",
-        "fresh_advice": "Đặt trong túi lưới hoặc khay thoáng khí ở ngăn mát, tránh bọc túi nilon kín gây đọng nước.",
-        "warn_advice": "Vỏ bắt đầu khô hoặc có đốm nhẹ, ưu tiên vắt nước dùng sớm.",
-        "rotten_advice": "Cam hỏng rất nhanh phát sinh mốc xanh/trắng, cần cách ly và loại bỏ ngay.",
-        "fresh_culinary": "Vắt nước cam tươi, ăn múi trực tiếp hoặc làm salad cam.",
-        "warn_culinary": "Vắt nước uống ngay nếu ruột bên trong vẫn còn thơm và không đắng.",
-        "rotten_culinary": "Không khuyến nghị chế biến thực phẩm.",
-    },
-    "Strawberry": {
-        "vi": "🍓 Dâu tây",
-        "fresh_preserve": "3 – 5 ngày (ngăn mát 2°C – 4°C)",
-        "warn_preserve": "Trong ngày (cần dùng ngay)",
-        "rotten_preserve": "Không nên tiếp tục bảo quản",
-        "fresh_advice": "Không rửa trước khi cất; xếp 1 lớp trong hộp kín có lót khăn giấy khô hút ẩm.",
-        "warn_advice": "Lọc bỏ quả dập nhũn ở đáy hộp và rửa ăn ngay phần còn tươi.",
-        "rotten_advice": "Dâu tây bị nhũn hoặc mốc trắng lan rất nhanh, nên bỏ để đảm bảo an toàn.",
-        "fresh_culinary": "Ăn tươi, trộn sữa chua Hy Lạp, trang trí bánh hoặc làm sinh tố.",
-        "warn_culinary": "Cắt bỏ chỗ dập nhẹ, sên mứt dâu hoặc nấu siro dâu.",
-        "rotten_culinary": "Không khuyến nghị chế biến thực phẩm.",
-    },
-}
-
-UI_TO_EN_FRUIT = {meta["vi"]: en for en, meta in FRUIT_META.items()}
 
 # =========================================================
 # CSS - GIAO DIỆN HEALTHY BITES TỐI ƯU
@@ -565,7 +458,7 @@ for k, v in defaults.items():
         st.session_state[k] = v
 
 # =========================================================
-# DỮ LIỆU CẨM NANG HOA QUẢ (KHỚP 6 LOẠI QUẢ CỦA DATASET1)
+# DỮ LIỆU CẨM NANG HOA QUẢ (6 LOẠI QUẢ DATASET1)
 # =========================================================
 FRUIT_GUIDES = [
     {
@@ -592,8 +485,8 @@ FRUIT_GUIDES = [
         "storage_type": "Ngăn mát tủ lạnh",
         "temp": "0°C – 4°C",
         "duration": "5 – 7 ngày",
-        "pick_tip": "Chọn chùm cuống còn xanh, quả căng mọng có lớp phấn trắng tự nhiên phủ đều, không bị rụng cuống.",
-        "store_tip": "Không rửa trước khi cất tủ lạnh; bảo quản nguyên chùm trong hộp có lót khăn giấy hút ẩm."
+        "pick_tip": "Chọn chùm cuống xanh, quả căng mọng có lớp phấn trắng tự nhiên phủ đều, không bị rụng cuống.",
+        "store_tip": "Không rửa trước khi cất tủ lạnh; bảo quản nguyên chùm trong hộp kín có lót khăn giấy hút ẩm."
     },
     {
         "name": "Xoài",
@@ -625,239 +518,7 @@ FRUIT_GUIDES = [
 ]
 
 # =========================================================
-# LÕI AI: NẠP MODEL EFFICIENTNETV2B0 & PHÂN TÍCH ẢNH (TTA 4 GÓC)
-# =========================================================
-def download_if_missing(url: str, save_path: str):
-    if url and not os.path.exists(save_path):
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        urllib.request.urlretrieve(url, save_path)
-
-
-@st.cache_resource(show_spinner="Đang tải mô hình AI EfficientNetV2B0...")
-def get_cached_model():
-    # 1. Tìm file model cục bộ trong thư mục models/
-    model_path = next((p for p in MODEL_CANDIDATES if os.path.exists(p)), None)
-
-    # 2. Nếu chưa có cục bộ nhưng có khai báo link GitHub Releases -> tự động tải về
-    if model_path is None and MODEL_URL:
-        target_path = MODEL_CANDIDATES[0]
-        download_if_missing(MODEL_URL, target_path)
-        model_path = target_path
-
-    if model_path is None or not os.path.exists(model_path):
-        raise FileNotFoundError(
-            "Không tìm thấy file model trong thư mục `models/` "
-            "(`fruit_model_inference.keras` hoặc `fruit_efficientnetv2_best.keras`). "
-            "Hãy đẩy file model vào thư mục `models/` hoặc điền link vào `MODEL_URL` ở đầu file `app.py`."
-        )
-
-    # 3. Nạp danh sách nhãn class_names.json
-    if not os.path.exists(LABELS_PATH) and LABELS_URL:
-        download_if_missing(LABELS_URL, LABELS_PATH)
-
-    if os.path.exists(LABELS_PATH):
-        with open(LABELS_PATH, "r", encoding="utf-8") as f:
-            class_names = json.load(f)
-    else:
-        class_names = DEFAULT_CLASS_NAMES
-
-    model = tf.keras.models.load_model(model_path, compile=False)
-    return model, class_names
-
-
-def parse_class_label(label: str):
-    low = label.lower()
-    if low.startswith("fresh"):
-        return "Fresh", label[5:]
-    if low.startswith("rotten"):
-        return "Rotten", label[6:]
-    return "Other", label
-
-
-def analyze_surface_pil(image: Image.Image):
-    """Phân tích màu sắc, vùng nâu/thâm và tạo ảnh trực quan bằng PIL + NumPy (không cần OpenCV)."""
-    img_224 = image.convert("RGB").resize(IMG_SIZE, Image.Resampling.BILINEAR)
-    rgb = np.array(img_224, dtype=np.uint8)
-    hsv = np.array(img_224.convert("HSV"), dtype=np.uint8)
-
-    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-
-    # Tách nền sáng đơn giản (nếu nền quá ít hoặc đồng màu thì lấy toàn bộ khung ảnh)
-    fg_mask = ~((s < 28) & (v > 225))
-    fg_pixels = int(fg_mask.sum())
-    if fg_pixels < 0.08 * (IMG_SIZE[0] * IMG_SIZE[1]):
-        fg_mask = np.ones((IMG_SIZE[0], IMG_SIZE[1]), dtype=bool)
-        fg_pixels = int(fg_mask.sum())
-
-    # Vùng tối (Kênh V thấp) và vùng nâu/thâm (Kênh H trong dải nâu-vàng đậm)
-    dark_mask = fg_mask & (v < 65)
-    brown_mask = fg_mask & (h >= 6) & (h <= 32) & (s >= 45) & (v >= 45) & (v <= 155)
-    defect_mask = dark_mask | brown_mask
-
-    dark_ratio = round(float(dark_mask.sum()) / fg_pixels * 100.0, 1)
-    brown_ratio = round(float(brown_mask.sum()) / fg_pixels * 100.0, 1)
-
-    # Điểm bề mặt vỏ (0 - 100)
-    surface_score = int(np.clip(round(100 - brown_ratio * 1.15 - dark_ratio * 0.95), 5, 100))
-
-    # Tạo ảnh trực quan: phủ lớp đỏ mờ lên vùng nghi ngờ thâm/tối + vẽ khung bao vật thể
-    overlay = rgb.copy().astype(np.float32)
-    red_tint = np.array([230.0, 45.0, 45.0], dtype=np.float32)
-    overlay[defect_mask] = 0.55 * overlay[defect_mask] + 0.45 * red_tint
-    vis_img = Image.fromarray(overlay.astype(np.uint8))
-
-    ys, xs = np.where(fg_mask)
-    if len(xs) > 0 and len(ys) > 0:
-        draw = ImageDraw.Draw(vis_img)
-        draw.rectangle([int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())], outline=(46, 204, 113), width=3)
-
-    # Đánh giá mô tả màu sắc theo độ bão hòa trung bình của vật thể
-    mean_sat = float(s[fg_mask].mean())
-    if mean_sat >= 115:
-        color_desc = "Màu sắc tươi sáng, độ bão hòa tốt"
-    elif mean_sat >= 70:
-        color_desc = "Màu sắc trung tính, ở mức khá"
-    else:
-        color_desc = "Màu hơi xỉn hoặc thiếu sáng"
-
-    if surface_score >= 82:
-        surface_desc = "Bề mặt mịn, ít vết thâm/đốm tối"
-    elif surface_score >= 60:
-        surface_desc = "Có một vài đốm sậm màu nhẹ trên vỏ"
-    else:
-        surface_desc = "Nhiều vùng thâm nâu hoặc mảng tối đáng chú ý"
-
-    return {
-        "surface_score": surface_score,
-        "brown_ratio": brown_ratio,
-        "dark_ratio": dark_ratio,
-        "color_desc": color_desc,
-        "surface_desc": surface_desc,
-        "visual_analysis": vis_img,
-    }
-
-
-def run_analysis(image: Image.Image, fruit_type: str = "Tự động nhận diện", strict: bool = False):
-    model, class_names = get_cached_model()
-
-    # Giữ nguyên pixel [0, 255] vì EfficientNetV2B0 đã tích hợp include_preprocessing=True
-    img_224 = image.convert("RGB").resize(IMG_SIZE, Image.Resampling.BILINEAR)
-    arr = np.array(img_224, dtype=np.float32)
-
-    # TTA 4 góc lật giúp tăng độ ổn định và độ chính xác
-    batch = np.stack([
-        arr,
-        np.fliplr(arr),
-        np.flipud(arr),
-        np.fliplr(np.flipud(arr)),
-    ], axis=0)
-
-    probs = np.mean(model.predict(batch, verbose=0), axis=0)
-
-    # Lấy Top 3 dự đoán gốc của AI
-    top3_idx = np.argsort(probs)[::-1][:3]
-    top3 = [(class_names[int(i)], round(float(probs[int(i)]) * 100.0, 1)) for i in top3_idx]
-
-    # Nếu người dùng chọn thủ công loại quả -> tập trung so sánh đúng cặp Fresh/Rotten của quả đó
-    manual_en = UI_TO_EN_FRUIT.get(fruit_type)
-    if manual_en:
-        idx_f = next((i for i, c in enumerate(class_names) if c.lower() == f"fresh{manual_en.lower()}"), None)
-        idx_r = next((i for i, c in enumerate(class_names) if c.lower() == f"rotten{manual_en.lower()}"), None)
-        if idx_f is not None and idx_r is not None:
-            pf = float(probs[idx_f])
-            pr = float(probs[idx_r])
-            pair_sum = pf + pr + 1e-8
-            is_fresh_pred = pf >= pr
-            status_raw = "Fresh" if is_fresh_pred else "Rotten"
-            fruit_en = manual_en
-            confidence = round(max(pf, pr) / pair_sum * 100.0, 1)
-            ai_fresh_score = (pf / pair_sum) * 100.0
-        else:
-            top_idx = int(np.argmax(probs))
-            status_raw, fruit_en = parse_class_label(class_names[top_idx])
-            confidence = round(float(probs[top_idx]) * 100.0, 1)
-            ai_fresh_score = confidence if status_raw == "Fresh" else (100.0 - confidence)
-    else:
-        top_idx = int(np.argmax(probs))
-        status_raw, fruit_en = parse_class_label(class_names[top_idx])
-        confidence = round(float(probs[top_idx]) * 100.0, 1)
-
-        # Tính xác suất tươi riêng cho đúng loại quả nhận diện được
-        idx_f = next((i for i, c in enumerate(class_names) if c.lower() == f"fresh{fruit_en.lower()}"), None)
-        idx_r = next((i for i, c in enumerate(class_names) if c.lower() == f"rotten{fruit_en.lower()}"), None)
-        if idx_f is not None and idx_r is not None:
-            pf, pr = float(probs[idx_f]), float(probs[idx_r])
-            ai_fresh_score = (pf / (pf + pr + 1e-8)) * 100.0
-        else:
-            ai_fresh_score = confidence if status_raw == "Fresh" else (100.0 - confidence)
-
-    surf = analyze_surface_pil(image)
-
-    # Tổng hợp chỉ số tươi (85% từ EfficientNetV2B0 + 15% từ phân tích bề mặt)
-    freshness_index = int(np.clip(round(0.85 * ai_fresh_score + 0.15 * surf["surface_score"]), 1, 100))
-
-    # Xếp loại trạng thái
-    conf_req = 85.0 if strict else 65.0
-    idx_req = 78 if strict else 60
-
-    if status_raw == "Other":
-        status = "Cần kiểm tra"
-        is_fresh = False
-    elif confidence < 50.0:
-        status = "Cần kiểm tra"
-        is_fresh = False
-    elif status_raw == "Fresh" and confidence >= conf_req and freshness_index >= idx_req:
-        status = "Tươi"
-        is_fresh = True
-    elif status_raw == "Fresh" or freshness_index >= 48:
-        status = "Cần kiểm tra"
-        is_fresh = False
-    else:
-        status = "Kém tươi"
-        is_fresh = False
-
-    meta = FRUIT_META.get(fruit_en)
-    if meta:
-        fruit_vi = meta["vi"]
-        if status == "Tươi":
-            preservation = meta["fresh_preserve"]
-            advice = meta["fresh_advice"]
-            culinary = meta["fresh_culinary"]
-        elif status == "Cần kiểm tra":
-            preservation = meta["warn_preserve"]
-            advice = meta["warn_advice"]
-            culinary = meta["warn_culinary"]
-        else:
-            preservation = meta["rotten_preserve"]
-            advice = meta["rotten_advice"]
-            culinary = meta["rotten_culinary"]
-    else:
-        fruit_vi = f"❓ {fruit_en} (Ngoài 6 loại quả)"
-        preservation = "Không xác định"
-        advice = "Ảnh có thể không thuộc 6 loại quả mô hình đã học (Táo, Chuối, Nho, Xoài, Cam, Dâu tây)."
-        culinary = "Vui lòng chụp rõ quả trong khung hình và thử lại."
-
-    return {
-        "fruit": fruit_vi,
-        "status": status,
-        "is_fresh": is_fresh,
-        "freshness_index": freshness_index,
-        "confidence": confidence,
-        "surface_score": surf["surface_score"],
-        "brown_ratio": surf["brown_ratio"],
-        "dark_ratio": surf["dark_ratio"],
-        "color": surf["color_desc"],
-        "surface": surf["surface_desc"],
-        "preservation": preservation,
-        "advice": advice,
-        "culinary": culinary,
-        "top3": top3,
-        "visual_analysis": surf["visual_analysis"],
-    }
-
-
-# =========================================================
-# HÀM HỖ TRỢ ẢNH & XUẤT EXCEL CÓ NHÚNG ẢNH
+# HÀM HỖ TRỢ & KẾT NỐI MODEL_UTILS (EFFICIENTNETV2B0 + OPENCV GRABCUT)
 # =========================================================
 def image_to_base64(img: Image.Image) -> str:
     thumb = img.copy()
@@ -916,6 +577,23 @@ def convert_batch_to_excel(df_results: pd.DataFrame, thumbnails: list = None) ->
                     ws_detail.add_image(xl_img, f"C{idx}")
 
     return output.getvalue()
+
+
+@st.cache_resource(show_spinner="Đang nạp mô hình EfficientNetV2B0...")
+def get_cached_model():
+    return load_freshness_model()
+
+
+def run_analysis(image: Image.Image, fruit_type: str = "Tự động nhận diện", strict: bool = False):
+    model, preprocess, device = get_cached_model()
+    return analyze_fruit_image(
+        image=image,
+        model=model,
+        preprocess=preprocess,
+        device=device,
+        fruit_type=fruit_type,
+        strict=strict
+    )
 
 
 # =========================================================
@@ -991,7 +669,6 @@ def render_scanner():
             if st.session_state.selected_fruit in fruit_options else 0
         )
 
-        # Thanh chọn 3 chế độ
         m1, m2, m3 = st.columns(3, gap="small")
         with m1:
             t1 = "primary" if st.session_state.input_mode == "upload" else "secondary"
@@ -1025,7 +702,7 @@ def render_scanner():
                 st.session_state.selected_fruit = chosen_fruit
                 st.info(
                     "💡 Chọn cùng lúc nhiều ảnh (JPG, PNG, WEBP). "
-                    "Hệ thống sẽ phân tích toàn bộ lô bằng EfficientNetV2B0 và xuất báo cáo Excel kèm hình ảnh từng mẫu."
+                    "Hệ thống sẽ phân tích toàn bộ lô bằng Hybrid AI (EfficientNetV2B0 + OpenCV) và xuất báo cáo Excel kèm hình ảnh."
                 )
 
             with c_up:
@@ -1070,14 +747,17 @@ def render_scanner():
                             batch_rows.append({
                                 "STT": idx,
                                 "Tên file ảnh": f.name,
-                                "Ảnh mẫu": "",  # Cột C trong Excel dùng để nhúng ảnh
+                                "Ảnh mẫu": "",
                                 "Loại quả nhận diện": res["fruit"],
+                                "Số quả trong ảnh": res.get("fruit_count", 1),
                                 "Trạng thái": res["status"],
-                                "Chỉ số tươi (/100)": res["freshness_index"],
+                                "Chỉ số tươi (/100)": res.get("freshness_index", res["confidence"]),
                                 "Độ tin cậy AI (%)": res["confidence"],
-                                "Điểm bề mặt (/100)": res["surface_score"],
-                                "Tỷ lệ đốm nâu (%)": res["brown_ratio"],
-                                "Tỷ lệ vùng tối (%)": res["dark_ratio"],
+                                "Điểm bề mặt (/100)": res.get("surface_score", 80),
+                                "Tỷ lệ đốm nâu (%)": res.get("brown_ratio", 0.0),
+                                "Tỷ lệ vùng tối (%)": res.get("dark_ratio", 0.0),
+                                "Tỷ lệ nấm mốc (%)": res.get("mold_ratio", 0.0),
+                                "Số vết hỏng": res.get("num_defects", 0),
                                 "Thời gian bảo quản": res["preservation"],
                                 "Khuyến nghị": res["advice"],
                                 "Gợi ý chế biến": res["culinary"],
@@ -1088,7 +768,7 @@ def render_scanner():
                             if st.session_state.settings["auto_save"]:
                                 history_item = {
                                     k: v for k, v in res.items()
-                                    if k not in ("visual_analysis", "top3")
+                                    if k not in ("visual_analysis", "per_fruit", "top3")
                                 }
                                 st.session_state.history.insert(0, {
                                     "time": datetime.now().strftime("%H:%M · %d/%m/%Y"),
@@ -1101,12 +781,15 @@ def render_scanner():
                                 "Tên file ảnh": f.name,
                                 "Ảnh mẫu": "",
                                 "Loại quả nhận diện": "Lỗi đọc ảnh",
+                                "Số quả trong ảnh": 0,
                                 "Trạng thái": "Lỗi",
                                 "Chỉ số tươi (/100)": 0,
                                 "Độ tin cậy AI (%)": 0,
                                 "Điểm bề mặt (/100)": 0,
                                 "Tỷ lệ đốm nâu (%)": 0.0,
                                 "Tỷ lệ vùng tối (%)": 0.0,
+                                "Tỷ lệ nấm mốc (%)": 0.0,
+                                "Số vết hỏng": 0,
                                 "Thời gian bảo quản": "-",
                                 "Khuyến nghị": f"Không thể xử lý file: {e}",
                                 "Gợi ý chế biến": "-",
@@ -1170,7 +853,7 @@ def render_scanner():
             return
 
         # =========================================================
-        # CHẾ ĐỘ 2: ĐƠN ẢNH / CAMERA
+        # CHẾ ĐỘ 2: ĐƠN ẢNH / CAMERA (GỌI OPENCV GRABCUT + EFFICIENTNETV2B0)
         # =========================================================
         col_left, col_right = st.columns([1, 1.15], gap="large")
 
@@ -1219,7 +902,7 @@ def render_scanner():
                 if scan_key != st.session_state.last_scan_key:
                     try:
                         image = Image.open(uploaded_file).convert("RGB")
-                        with st.spinner("Đang nhận diện & đánh giá độ tươi bằng EfficientNetV2B0 (TTA 4 góc)..."):
+                        with st.spinner("Đang phân đoạn GrabCut & đánh giá độ tươi bằng Hybrid AI..."):
                             res = run_analysis(
                                 image,
                                 fruit_type=st.session_state.selected_fruit,
@@ -1235,7 +918,7 @@ def render_scanner():
                         if is_new_image and st.session_state.settings["auto_save"]:
                             history_item = {
                                 k: v for k, v in res.items()
-                                if k not in ("visual_analysis", "top3")
+                                if k not in ("visual_analysis", "per_fruit", "top3")
                             }
                             entry = {
                                 "time": datetime.now().strftime("%H:%M · %d/%m/%Y"),
@@ -1281,19 +964,18 @@ def render_scanner():
                 card_html = (
                     f'<div class="res-card-box">'
                     f'<div class="res-header-row">'
-                    f'<span style="font-size:17px; font-weight:800; color:#3B1D1E;">🔍 Báo cáo phân tích AI</span>'
+                    f'<span style="font-size:17px; font-weight:800; color:#3B1D1E;">🔍 Báo cáo phân tích Hybrid AI</span>'
                     f'<span class="{badge_cls}">{badge_icon} {res["status"]}</span>'
                     f'</div>'
                     f'<div class="kpi-grid">'
-                    f'<div class="kpi-mini"><div class="kpi-mini-label">Chỉ số tươi tổng hợp</div><div class="kpi-mini-val">{res["freshness_index"]}/100</div></div>'
+                    f'<div class="kpi-mini"><div class="kpi-mini-label">Chỉ số tươi tổng hợp</div><div class="kpi-mini-val">{res.get("freshness_index", res["confidence"])}/100</div></div>'
                     f'<div class="kpi-mini"><div class="kpi-mini-label">Độ tin cậy AI</div><div class="kpi-mini-val">{res["confidence"]}%</div></div>'
-                    f'<div class="kpi-mini"><div class="kpi-mini-label">Điểm bề mặt vỏ</div><div class="kpi-mini-val">{res["surface_score"]}/100</div></div>'
+                    f'<div class="kpi-mini"><div class="kpi-mini-label">Điểm bề mặt vỏ</div><div class="kpi-mini-val">{res.get("surface_score", 80)}/100</div></div>'
                     f'</div>'
-                    f'<div class="detail-row"><span>🍓 <b>Loại quả nhận diện:</b></span><span><b>{res["fruit"]}</b></span></div>'
+                    f'<div class="detail-row"><span>🍓 <b>Loại quả nhận diện:</b></span><span><b>{res["fruit"]}</b> ({res.get("fruit_count", 1)} quả)</span></div>'
                     f'<div class="detail-row"><span>🎨 <b>Đánh giá màu sắc:</b></span><span>{res["color"]}</span></div>'
                     f'<div class="detail-row"><span>✨ <b>Tình trạng bề mặt:</b></span><span>{res["surface"]}</span></div>'
-                    f'<div class="detail-row"><span>🟤 <b>Tỷ lệ đốm nâu/thâm (HSV):</b></span><span><b>{res["brown_ratio"]}%</b> diện tích quả</span></div>'
-                    f'<div class="detail-row"><span>🌑 <b>Tỷ lệ vùng tối (Kênh V):</b></span><span><b>{res["dark_ratio"]}%</b> diện tích quả</span></div>'
+                    f'<div class="detail-row"><span>🟤 <b>Đốm nâu / Vùng tối / Mốc:</b></span><span><b>{res.get("brown_ratio", 0)}%</b> · <b>{res["dark_ratio"]}%</b> · <b>{res.get("mold_ratio", 0)}%</b> ({res.get("num_defects", 0)} vết)</span></div>'
                     f'<div class="detail-row"><span>❄️ <b>Thời gian bảo quản:</b></span><span style="color:#A31D18; font-weight:700;">{res["preservation"]}</span></div>'
                     f'<div class="note-box-preserve">💡 <b>Khuyến nghị bảo quản:</b> {res["advice"]}</div>'
                     f'{culinary_block}'
@@ -1302,15 +984,15 @@ def render_scanner():
                 st.markdown(card_html, unsafe_allow_html=True)
 
                 if res.get("top3"):
-                    with st.expander("📊 Xem Top 3 xác suất dự đoán của mô hình AI", expanded=False):
+                    with st.expander("📊 Xem Top 3 xác suất dự đoán của EfficientNetV2B0", expanded=False):
                         for label_name, prob_pct in res["top3"]:
                             st.progress(min(int(round(prob_pct)), 100), text=f"{label_name}: {prob_pct}%")
 
-                if res.get("visual_analysis") is not None:
-                    with st.expander("🔬 Xem bản đồ tách vùng & điểm thâm bề mặt", expanded=True):
+                if "visual_analysis" in res and res["visual_analysis"] is not None:
+                    with st.expander("🔬 Xem bản đồ phân đoạn GrabCut & vùng thâm (OpenCV)", expanded=True):
                         st.image(
                             res["visual_analysis"],
-                            caption="Khung xanh: Vùng vật thể | Vùng phủ đỏ: Khu vực có sắc nâu/tối nghi ngờ",
+                            caption="Viền xanh/cam/đỏ: Ranh giới quả tách nền | Viền vàng & phủ đỏ: Cụm vết thâm/mốc",
                             use_container_width=True
                         )
             else:
@@ -1318,12 +1000,12 @@ def render_scanner():
                     '<div class="res-card-box" style="min-height: 410px; display:flex; flex-direction:column; justify-content:center;">'
                     '<div style="font-size:18px; font-weight:800; color:#3B1D1E; margin-bottom:10px;">🔍 Sẵn sàng kiểm tra độ tươi</div>'
                     '<p style="font-size:14px; color:#543537; line-height:1.6;">'
-                    'Tải ảnh lên hoặc chụp trực tiếp bằng camera ở khung bên trái để hệ thống nhận diện loại quả và đánh giá độ tươi.'
+                    'Tải ảnh lên hoặc chụp trực tiếp bằng camera ở khung bên trái để hệ thống đánh giá toàn diện độ tươi của hoa quả.'
                     '</p>'
                     '<div class="detail-row"><span>🤖 <b>Nhánh Deep Learning:</b></span><span>EfficientNetV2B0 (TTA 4 góc)</span></div>'
+                    '<div class="detail-row"><span>✂️ <b>Nhánh Thị giác máy tính:</b></span><span>GrabCut + Khử nền + HSV/LAB + Contour</span></div>'
                     '<div class="detail-row"><span>🍎 <b>Phạm vi nhận diện:</b></span><span>Táo, Chuối, Nho, Xoài, Cam, Dâu tây</span></div>'
-                    '<div class="detail-row"><span>📊 <b>Chỉ số đầu ra:</b></span><span>Điểm tươi tổng hợp, vùng thâm, bảo quản</span></div>'
-                    '<div class="note-box-preserve">📸 <b>Mẹo chụp chuẩn:</b> Đặt quả ở giữa khung hình, ánh sáng tự nhiên đều để AI đánh giá chính xác nhất.</div>'
+                    '<div class="note-box-preserve">📸 <b>Mẹo chụp chuẩn:</b> Đặt quả ở giữa khung hình, chừa nhẹ khoảng nền xung quanh để thuật toán GrabCut khoanh viền chính xác nhất.</div>'
                     '</div>'
                 )
                 st.markdown(ready_html, unsafe_allow_html=True)
@@ -1358,7 +1040,7 @@ def render_overview():
         with c2:
             st.markdown(f'<div class="soft-white-card"><b>Tỷ lệ đạt tươi</b><h2 style="color:#2E5A27;margin:4px 0;">{fresh_rate}%</h2><span>{fresh_cnt}/{total} mẫu đạt chuẩn</span></div>', unsafe_allow_html=True)
         with c3:
-            st.markdown(f'<div class="soft-white-card"><b>Chỉ số tươi TB</b><h2 style="color:#A31D18;margin:4px 0;">{avg_idx}/100</h2><span>Điểm AI tổng hợp</span></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="soft-white-card"><b>Chỉ số tươi TB</b><h2 style="color:#A31D18;margin:4px 0;">{avg_idx}/100</h2><span>Điểm Hybrid AI</span></div>', unsafe_allow_html=True)
         with c4:
             st.markdown(f'<div class="soft-white-card"><b>Mục tiêu tuần</b><h2 style="color:#A31D18;margin:4px 0;">{min(total, goal)}/{goal}</h2><span>Lượt kiểm tra</span></div>', unsafe_allow_html=True)
 
