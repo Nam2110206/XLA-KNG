@@ -7,8 +7,16 @@ import numpy as np
 from PIL import Image
 import tensorflow as tf
 
+# Nạp tùy chọn Ultralytics YOLO (không gây lỗi nếu môi trường chưa cài)
+try:
+    from ultralytics import YOLO
+    HAS_YOLO = True
+except ImportError:
+    YOLO = None
+    HAS_YOLO = False
+
 # =========================================================
-# CẤU HÌNH ĐƯỜNG DẪN MODEL & NHÃN (EFFICIENTNETV2B0 - 12 LỚP)
+# CẤU HÌNH ĐƯỜNG DẪN MODEL & NHÃN (EFFICIENTNETV2B0 + YOLOV8)
 # =========================================================
 MODEL_CANDIDATES = [
     os.path.join("models", "fruit_model_inference.keras"),
@@ -20,16 +28,23 @@ LABEL_CANDIDATES = [
     os.path.join("models", "class_names.json"),
     "class_names.json",
 ]
+YOLO_CANDIDATES = [
+    os.path.join("models", "fruit_yolo_best.pt"),
+    os.path.join("models", "best.pt"),
+    "best.pt",
+    "yolov8n.pt",
+]
 
 # Link tải trực tiếp từ GitHub Releases (repo Public).
 # Nếu đã đẩy thẳng file vào thư mục models/ thì có thể để trống "".
 MODEL_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/fruit_model_inference.keras"
 LABELS_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/class_names.json"
+YOLO_URL = ""  # Có thể điền link GitHub Releases của file best.pt khi đã train YOLO
 
 IMG_SIZE = (224, 224)
 NO_FRUIT_STATUS = "Không nhận dc ảnh"
 
-# Ngưỡng phát hiện ảnh không có quả
+# Ngưỡng phát hiện ảnh không có quả (dùng chung cho cả model 12 lớp và 13 lớp)
 NO_FRUIT_MIN_CONF_PCT = 45.0     # Top-1 xác suất softmax tối thiểu (%)
 NO_FRUIT_MAX_ENTROPY = 0.78      # Entropy chuẩn hóa tối đa (0 = rất chắc chắn, 1 = đoán mò)
 
@@ -39,6 +54,18 @@ DEFAULT_CLASS_NAMES = [
     "RottenApple", "RottenBanana", "RottenGrape",
     "RottenMango", "RottenOrange", "RottenStrawberry",
 ]
+
+# Các tên lớp Non-Fruit được nhận diện tự động khi nâng cấp lên model 13 lớp
+NON_FRUIT_CLASS_ALIASES = {
+    "non_fruit", "nonfruit", "not_fruit", "notfruit", "other", "background",
+}
+
+# Các nhãn không phải quả phổ biến trong COCO (khi dùng yolov8n.pt mặc định)
+COCO_NON_FRUIT_LABELS = {
+    "person", "bicycle", "car", "motorcycle", "bus", "truck", "cat", "dog",
+    "chair", "couch", "bed", "laptop", "mouse", "keyboard", "cell phone",
+    "book", "tv", "bottle", "cup",
+}
 
 FRUIT_DISPLAY_MAP = {
     "apple": "🍎 Táo",
@@ -122,7 +149,7 @@ FRUIT_ADVICE_MAP = {
 
 
 # =========================================================
-# PHẦN 1: MÔ HÌNH DEEP LEARNING (EFFICIENTNETV2B0 - TENSORFLOW/KERAS)
+# PHẦN 1: MÔ HÌNH DEEP LEARNING (EFFICIENTNETV2B0 + YOLOV8)
 # =========================================================
 def _download_if_missing(url: str, save_path: str):
     if not url or os.path.exists(save_path):
@@ -143,6 +170,12 @@ def _download_if_missing(url: str, save_path: str):
             except OSError:
                 pass
         raise RuntimeError(f"Không thể tải file từ {url}: {e}") from e
+
+
+def _is_non_fruit_class(label: str) -> bool:
+    """Nhận diện nhãn Non-Fruit khi mô hình được train 13 lớp."""
+    norm = str(label or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return norm in NON_FRUIT_CLASS_ALIASES
 
 
 def _normalize_fruit_key(raw_name: str):
@@ -166,6 +199,8 @@ def _normalize_fruit_key(raw_name: str):
 
 
 def _parse_class_label(label: str):
+    if _is_non_fruit_class(label):
+        return "NonFruit", None
     low = str(label).lower()
     if low.startswith("fresh"):
         return "Fresh", _normalize_fruit_key(label[5:]) or label[5:]
@@ -174,10 +209,21 @@ def _parse_class_label(label: str):
     return "Other", label
 
 
-def load_freshness_model(device=None):
+def _detect_if_custom_yolo(yolo_model) -> bool:
+    """Phân biệt YOLO custom (train riêng cho hoa quả) với yolov8n.pt (COCO 80 lớp)."""
+    names = yolo_model.names
+    if isinstance(names, dict):
+        name_list = [str(v).lower() for v in names.values()]
+    else:
+        name_list = [str(v).lower() for v in names]
+    return len(name_list) <= 20
+
+
+def load_freshness_model(device=None, enable_yolo=True):
     """
-    Nạp mô hình EfficientNetV2B0 (.keras) và danh sách nhãn (class_names.json).
-    Trả về tuple 3 phần tử (model, class_names, device_name) để tương thích hoàn toàn với app.py.
+    Nạp mô hình EfficientNetV2B0 (.keras), danh sách nhãn (12 hoặc 13 lớp)
+    và mô hình YOLOv8 (nếu có sẵn trong dự án).
+    Trả về tuple 3 phần tử (model_bundle, class_names, device_name) để tương thích hoàn toàn với app.py.
     """
     model_path = next((p for p in MODEL_CANDIDATES if os.path.exists(p)), None)
 
@@ -205,29 +251,77 @@ def load_freshness_model(device=None):
     else:
         class_names = list(DEFAULT_CLASS_NAMES)
 
-    model = tf.keras.models.load_model(model_path, compile=False)
+    cnn_model = tf.keras.models.load_model(model_path, compile=False)
+
+    yolo_model = None
+    yolo_is_custom = False
+    if enable_yolo and HAS_YOLO:
+        yolo_path = next((p for p in YOLO_CANDIDATES if os.path.exists(p)), None)
+        if yolo_path is None and YOLO_URL:
+            target_yolo = YOLO_CANDIDATES[0]
+            try:
+                _download_if_missing(YOLO_URL, target_yolo)
+                yolo_path = target_yolo
+            except Exception:
+                yolo_path = None
+
+        if yolo_path and os.path.exists(yolo_path):
+            try:
+                yolo_model = YOLO(yolo_path)
+                yolo_is_custom = _detect_if_custom_yolo(yolo_model)
+            except Exception:
+                yolo_model = None
+
     gpus = tf.config.list_physical_devices("GPU")
     device_name = "GPU" if gpus else "CPU"
-    return model, class_names, device_name
+    model_bundle = {
+        "cnn": cnn_model,
+        "yolo": yolo_model,
+        "yolo_is_custom": yolo_is_custom,
+    }
+    return model_bundle, class_names, device_name
+
+
+def _predict_batch_tta(cnn_model, pil_crops) -> np.ndarray:
+    """
+    Suy luận EfficientNetV2B0 theo lô cho 1 hoặc nhiều quả trong 1 lần gọi model.predict().
+    - 1 quả: TTA 4 góc lật để tối đa hóa độ chính xác.
+    - Nhiều quả: TTA 2 góc lật (gốc + lật ngang) để tối ưu tốc độ.
+    Lưu ý: Giữ nguyên pixel trong dải [0, 255] vì model đã bật include_preprocessing=True.
+    """
+    n_crops = len(pil_crops)
+    if n_crops == 0:
+        return np.empty((0, 0), dtype=np.float32)
+
+    tta_views = 4 if n_crops == 1 else 2
+    batch_list = []
+
+    for rgb_image in pil_crops:
+        img_224 = rgb_image.resize(IMG_SIZE, Image.Resampling.BILINEAR)
+        arr = np.array(img_224, dtype=np.float32)
+        if tta_views == 4:
+            batch_list.extend([
+                arr,
+                np.fliplr(arr),
+                np.flipud(arr),
+                np.fliplr(np.flipud(arr)),
+            ])
+        else:
+            batch_list.extend([
+                arr,
+                np.fliplr(arr),
+            ])
+
+    batch = np.stack(batch_list, axis=0)
+    preds = np.asarray(cnn_model.predict(batch, verbose=0), dtype=np.float32)
+    preds = preds.reshape(n_crops, tta_views, -1)
+    return np.mean(preds, axis=1)
 
 
 def _predict_probs_tta(model, rgb_image: Image.Image) -> np.ndarray:
-    """
-    Suy luận bằng EfficientNetV2B0 với TTA 4 góc lật.
-    Lưu ý: Giữ nguyên pixel trong dải [0, 255] vì model đã bật include_preprocessing=True.
-    """
-    img_224 = rgb_image.resize(IMG_SIZE, Image.Resampling.BILINEAR)
-    arr = np.array(img_224, dtype=np.float32)
-
-    batch = np.stack([
-        arr,
-        np.fliplr(arr),
-        np.flipud(arr),
-        np.fliplr(np.flipud(arr)),
-    ], axis=0)
-
-    preds = np.asarray(model.predict(batch, verbose=0), dtype=np.float32)
-    return np.mean(preds, axis=0)
+    """Giữ tương thích ngược: suy luận 1 ảnh bằng TTA 4 góc."""
+    cnn_model = model["cnn"] if isinstance(model, dict) else model
+    return _predict_batch_tta(cnn_model, [rgb_image])[0]
 
 
 def _tinh_entropy_chuan_hoa(probs: np.ndarray) -> float:
@@ -241,6 +335,100 @@ def _tinh_entropy_chuan_hoa(probs: np.ndarray) -> float:
     p = np.clip(p / total, 1e-12, 1.0)
     entropy = -float(np.sum(p * np.log(p)))
     return entropy / float(np.log(len(p)))
+
+
+def _interpret_probs(probs: np.ndarray, class_names, manual_key=None):
+    """
+    Giải mã vector xác suất softmax (tương thích cả model 12 lớp hiện tại và 13 lớp có NonFruit).
+    """
+    raw_max_prob_pct = float(np.max(probs)) * 100.0
+    norm_entropy = _tinh_entropy_chuan_hoa(probs)
+    top3_idx = np.argsort(probs)[::-1][:3]
+    top3 = [(class_names[int(i)], round(float(probs[int(i)]) * 100.0, 1)) for i in top3_idx]
+
+    pred_idx = int(np.argmax(probs))
+    top_label = class_names[pred_idx]
+
+    # Cổng chặn trực tiếp lớp NonFruit (khi model đã được train 13 lớp)
+    if _is_non_fruit_class(top_label):
+        return {
+            "is_valid_fruit": False,
+            "reason": "Mô hình phân loại đối tượng không phải hoa quả (NonFruit).",
+            "raw_label": top_label,
+            "top3": top3,
+            "raw_max_prob_pct": raw_max_prob_pct,
+            "norm_entropy": norm_entropy,
+        }
+
+    # Cổng chặn ngoài phân bố OOD (hiệu quả cho cả model 12 lớp và 13 lớp)
+    if raw_max_prob_pct < NO_FRUIT_MIN_CONF_PCT or norm_entropy > NO_FRUIT_MAX_ENTROPY:
+        return {
+            "is_valid_fruit": False,
+            "reason": "Không tìm thấy hoa quả rõ ràng hoặc ảnh không thuộc 6 loại quả hỗ trợ.",
+            "raw_label": top_label,
+            "top3": top3,
+            "raw_max_prob_pct": raw_max_prob_pct,
+            "norm_entropy": norm_entropy,
+        }
+
+    fresh_total = sum(float(probs[i]) for i, c in enumerate(class_names) if c.lower().startswith("fresh")) * 100.0
+    rotten_total = sum(float(probs[i]) for i, c in enumerate(class_names) if c.lower().startswith("rotten")) * 100.0
+
+    status_raw, auto_fruit_key = _parse_class_label(top_label)
+    if status_raw in ("Other", "NonFruit"):
+        return {
+            "is_valid_fruit": False,
+            "reason": "Nhãn dự đoán không thuộc nhóm hoa quả hỗ trợ.",
+            "raw_label": top_label,
+            "top3": top3,
+            "raw_max_prob_pct": raw_max_prob_pct,
+            "norm_entropy": norm_entropy,
+        }
+
+    target_key = manual_key or auto_fruit_key
+    idx_f = next(
+        (i for i, c in enumerate(class_names)
+         if c.lower().startswith("fresh") and _normalize_fruit_key(c) == target_key),
+        None
+    )
+    idx_r = next(
+        (i for i, c in enumerate(class_names)
+         if c.lower().startswith("rotten") and _normalize_fruit_key(c) == target_key),
+        None
+    )
+
+    if idx_f is not None and idx_r is not None:
+        pf, pr = float(probs[idx_f]), float(probs[idx_r])
+        pair_sum = pf + pr + 1e-8
+        is_fresh_pred = pf >= pr
+        raw_label = class_names[idx_f if is_fresh_pred else idx_r]
+        confidence = (
+            int(round((max(pf, pr) / pair_sum) * 100.0))
+            if manual_key
+            else int(round(raw_max_prob_pct))
+        )
+        ai_fresh_score = (pf / pair_sum) * 100.0
+        rotten_prob = (pr / pair_sum) * 100.0
+    else:
+        is_fresh_pred = (status_raw == "Fresh")
+        raw_label = top_label
+        confidence = int(round(raw_max_prob_pct))
+        ai_fresh_score = fresh_total if is_fresh_pred else max(0.0, 100.0 - rotten_total)
+        rotten_prob = rotten_total
+
+    return {
+        "is_valid_fruit": True,
+        "reason": "",
+        "fruit_key": target_key,
+        "raw_label": raw_label,
+        "is_fresh_pred": is_fresh_pred,
+        "confidence": confidence,
+        "ai_fresh_score": ai_fresh_score,
+        "rotten_prob": rotten_prob,
+        "raw_max_prob_pct": raw_max_prob_pct,
+        "norm_entropy": norm_entropy,
+        "top3": top3,
+    }
 
 
 # =========================================================
@@ -361,7 +549,7 @@ def _tao_ket_qua_khong_nhan_duoc_anh(
 
 
 # =========================================================
-# PHẦN 3: PIPELINE XỬ LÝ ẢNH OPENCV (GRABCUT + 6 LOẠI QUẢ)
+# PHẦN 3: PIPELINE XỬ LÝ ẢNH OPENCV (YOLO + GRABCUT + 6 LOẠI QUẢ)
 # =========================================================
 def doc_anh(duong_dan):
     if not os.path.exists(duong_dan):
@@ -493,7 +681,7 @@ def _loc_cum_qua_hop_le(cnt, anh_hsv, is_clean_bg):
 
 def phan_doan_nhieu_qua(anh, multi_fruit="auto", min_area_ratio=0.025, allow_empty=False):
     """
-    Tách đối tượng quả khỏi nền.
+    Tách đối tượng quả khỏi nền bằng GrabCut + hình thái học.
     - multi_fruit=False : Chỉ giữ 1 quả lớn nhất.
     - multi_fruit=True  : Giữ tất cả các quả đặt rời nhau (>= min_area_ratio khung hình).
     - multi_fruit="auto": Tự nhận diện 1 hay nhiều quả, kèm lọc chống nhận nhầm nền tạp.
@@ -617,6 +805,157 @@ def phan_doan_qua(anh, multi_fruit="auto"):
     for m in danh_sach_mask:
         mask_tong = cv2.bitwise_or(mask_tong, m)
     return mask_tong
+
+
+def _calc_iou(box_a, box_b) -> float:
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(1, (ax2 - ax1) * (ay2 - ay1))
+    area_b = max(1, (bx2 - bx1) * (by2 - by1))
+    return inter / float(area_a + area_b - inter)
+
+
+def _detect_candidates_yolo(anh_bgr, yolo_model, yolo_is_custom=False, conf=0.28, multi_fruit="auto"):
+    """
+    Phát hiện từng đối tượng quả bằng YOLOv8 (kế thừa từ xla_ck.py),
+    lọc trùng IoU > 0.65 và ghi nhận tín hiệu non-fruit rõ rệt.
+    """
+    h, w = anh_bgr.shape[:2]
+    frame_area = float(h * w)
+    results = yolo_model.predict(source=anh_bgr, conf=conf, verbose=False)
+    if not results or len(results[0].boxes) == 0:
+        return [], False
+
+    raw_candidates = []
+    strong_non_fruit = False
+
+    for box in results[0].boxes:
+        x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int).tolist()
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+        bw, bh = x2 - x1, y2 - y1
+        area_ratio = (bw * bh) / frame_area
+        if bw < 16 or bh < 16 or area_ratio < 0.015:
+            continue
+
+        cls_id = int(box.cls[0])
+        yolo_label = str(yolo_model.names[cls_id])
+        yolo_conf = float(box.conf[0])
+        low_label = yolo_label.lower()
+
+        if yolo_is_custom:
+            if _is_non_fruit_class(low_label):
+                if yolo_conf >= 0.65 and area_ratio >= 0.30:
+                    strong_non_fruit = True
+                continue
+            yolo_fruit = _normalize_fruit_key(low_label)  # None nếu YOLO train 1 lớp chung "fruit"
+        else:
+            yolo_fruit = _normalize_fruit_key(low_label)
+            if yolo_fruit is None:
+                if low_label in COCO_NON_FRUIT_LABELS and yolo_conf >= 0.65 and area_ratio >= 0.35:
+                    strong_non_fruit = True
+                continue
+
+        raw_candidates.append({
+            "bbox": (x1, y1, x2, y2),
+            "area": bw * bh,
+            "yolo_label": yolo_label,
+            "yolo_fruit": yolo_fruit,
+            "yolo_conf": round(yolo_conf * 100.0, 1),
+        })
+
+    # Lọc trùng box có IoU > 0.65 (giữ box độ tin cậy cao hơn)
+    raw_candidates.sort(key=lambda d: d["yolo_conf"], reverse=True)
+    kept = []
+    for cand in raw_candidates:
+        if all(_calc_iou(cand["bbox"], k["bbox"]) <= 0.65 for k in kept):
+            kept.append(cand)
+
+    if not kept:
+        return [], strong_non_fruit
+
+    if multi_fruit is False:
+        kept = [max(kept, key=lambda d: (d["area"], d["yolo_conf"]))]
+    else:
+        row_step = max(40, h // 4)
+        kept.sort(key=lambda d: (d["bbox"][1] // row_step, d["bbox"][0]))
+
+    return kept, strong_non_fruit
+
+
+def _segment_fruit_inside_box(anh_bgr, bbox):
+    """
+    Chạy GrabCut cục bộ ngay bên trong Bounding Box của YOLO (mở rộng nhẹ viền 8%)
+    để tách ranh giới quả chuẩn xác, loại sạch 4 góc nền thừa trước khi đo vết thâm.
+    """
+    h, w = anh_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+
+    pad_x = max(6, int(bw * 0.08))
+    pad_y = max(6, int(bh * 0.08))
+    rx1, ry1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+    rx2, ry2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
+
+    roi = anh_bgr[ry1:ry2, rx1:rx2]
+    rh, rw = roi.shape[:2]
+    roi_hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+
+    nen_trang = (roi_hsv[:, :, 1] < 25) & (roi_hsv[:, :, 2] > 235)
+    nen_den = roi_hsv[:, :, 2] < 12
+
+    if float(np.mean(nen_trang)) > 0.15:
+        local_mask = np.where(nen_trang | nen_den, 0, 255).astype(np.uint8)
+    else:
+        gc_mask = np.zeros((rh, rw), np.uint8)
+        bgd = np.zeros((1, 65), np.float64)
+        fgd = np.zeros((1, 65), np.float64)
+        inner_rect = (
+            max(1, x1 - rx1),
+            max(1, y1 - ry1),
+            max(2, min(rw - 2, bw)),
+            max(2, min(rh - 2, bh)),
+        )
+        try:
+            cv2.grabCut(roi, gc_mask, inner_rect, bgd, fgd, 3, cv2.GC_INIT_WITH_RECT)
+            local_mask = np.where(
+                (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0
+            ).astype(np.uint8)
+        except Exception:
+            local_mask = np.zeros((rh, rw), dtype=np.uint8)
+        local_mask[nen_trang | nen_den] = 0
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    local_mask = cv2.morphologyEx(local_mask, cv2.MORPH_CLOSE, kernel)
+    local_mask = cv2.morphologyEx(local_mask, cv2.MORPH_OPEN, kernel)
+
+    contours, _ = cv2.findContours(local_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    box_area = float(bw * bh)
+    clean_local = np.zeros((rh, rw), dtype=np.uint8)
+
+    if contours:
+        cnt_max = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(cnt_max) >= 0.20 * box_area:
+            cv2.drawContours(clean_local, [cnt_max], -1, 255, thickness=cv2.FILLED)
+
+    if np.count_nonzero(clean_local) < 0.20 * box_area:
+        cx = (x1 - rx1) + bw // 2
+        cy = (y1 - ry1) + bh // 2
+        cv2.ellipse(
+            clean_local,
+            (cx, cy),
+            (max(2, int(bw * 0.46)), max(2, int(bh * 0.46))),
+            0, 0, 360, 255, -1,
+        )
+
+    full_mask = np.zeros((h, w), dtype=np.uint8)
+    full_mask[ry1:ry2, rx1:rx2] = clean_local
+    return full_mask
 
 
 def _chuan_hoa_loai_qua(loai_qua, anh_hsv, anh_lab, mask_qua):
@@ -1068,6 +1407,65 @@ def tinh_ty_le_mask(mask, mask_qua):
     return round(float(np.count_nonzero(mask) / so_pixel_qua * 100), 1)
 
 
+def _phan_tich_be_mat_mot_qua(anh_xu_ly, mask_i, fruit_key=None):
+    """Đo định lượng bề mặt OpenCV cho 1 đối tượng quả cụ thể."""
+    h, w = anh_xu_ly.shape[:2]
+    x, y, bw, bh = cv2.boundingRect(mask_i)
+    pad = 12
+    rx1, ry1 = max(0, x - pad), max(0, y - pad)
+    rx2, ry2 = min(w, x + bw + pad), min(h, y + bh + pad)
+
+    anh_roi = anh_xu_ly[ry1:ry2, rx1:rx2]
+    mask_roi = mask_i[ry1:ry2, rx1:rx2]
+
+    fruit_key_norm = _normalize_fruit_key(fruit_key)
+    min_area_map = {"strawberry": 0.40, "mango": 0.25, "grape": 0.25}
+    min_pct = min_area_map.get(fruit_key_norm, 0.15)
+
+    mask_mau = tao_mask_mau(anh_roi, mask_roi, loai_qua=fruit_key_norm)
+    mask_vung_toi = tao_mask_vung_toi(anh_roi, mask_roi, loai_qua=fruit_key_norm)
+    mask_moc = tao_mask_moc(anh_roi, mask_roi, loai_qua=fruit_key_norm)
+
+    defect_raw = cv2.bitwise_or(cv2.bitwise_or(mask_mau, mask_vung_toi), mask_moc)
+    cinfo = phan_tich_contour_vung_hong(defect_raw, mask_roi, min_area_pct=min_pct)
+    defect_clean = cinfo["clean_mask"]
+
+    offset = np.array([[[rx1, ry1]]], dtype=np.int32)
+    shifted_contours = [cnt + offset for cnt in cinfo["contours"]]
+
+    brown_r = tinh_ty_le_mask(cv2.bitwise_and(mask_mau, defect_clean), mask_roi)
+    dark_r = tinh_ty_le_mask(cv2.bitwise_and(mask_vung_toi, defect_clean), mask_roi)
+    mold_r = tinh_ty_le_mask(cv2.bitwise_and(mask_moc, defect_clean), mask_roi)
+    total_r = cinfo["total_defect_ratio"]
+    max_r = cinfo["max_defect_ratio"]
+    n_def = cinfo["num_defects"]
+
+    penalty = (total_r * 1.4) + (max_r * 2.2) + (mold_r * 2.5)
+    surface_score = int(np.clip(round(100 - penalty), 5, 100))
+
+    if surface_score >= 75:
+        status_cv = "Tươi"
+    elif surface_score >= 50:
+        status_cv = "Cần kiểm tra"
+    else:
+        status_cv = "Kém tươi"
+
+    return {
+        "bbox": (x, y, bw, bh),
+        "roi_box": (rx1, ry1, rx2, ry2),
+        "defect_clean": defect_clean,
+        "shifted_contours": shifted_contours,
+        "brown_ratio": brown_r,
+        "dark_ratio": dark_r,
+        "mold_ratio": mold_r,
+        "total_defect_ratio": total_r,
+        "max_defect_ratio": max_r,
+        "num_defects": n_def,
+        "surface_score": surface_score,
+        "status_cv": status_cv,
+    }
+
+
 def xu_ly_anh_opencv(duong_dan, loai_qua=None, multi_fruit="auto"):
     anh_goc = doc_anh(duong_dan)
     if anh_goc is None:
@@ -1114,7 +1512,9 @@ def analyze_opencv_features(
     multi_fruit="auto",
     allow_empty: bool = False,
 ):
-    """Phân tích định lượng bề mặt bằng OpenCV (tích hợp đơn quả, đa quả và 6 loại quả)."""
+    """
+    Phân tích định lượng bề mặt thuần OpenCV (giữ tương thích ngược cho script kiểm thử độc lập).
+    """
     if max_size is None:
         max_size = 360 if multi_fruit is False else 440
 
@@ -1145,10 +1545,6 @@ def analyze_opencv_features(
             "visual_analysis": _tao_anh_canh_bao_khong_qua(rgb_image),
         }
 
-    fruit_key_norm = _normalize_fruit_key(fruit_hint)
-    min_area_map = {"strawberry": 0.40, "mango": 0.25, "grape": 0.25}
-    min_pct = min_area_map.get(fruit_key_norm, 0.15)
-
     mask_tong = np.zeros((h, w), dtype=np.uint8)
     defect_tong = np.zeros((h, w), dtype=np.uint8)
     per_fruit = []
@@ -1156,55 +1552,24 @@ def analyze_opencv_features(
 
     for idx, mask_i in enumerate(danh_sach_mask, start=1):
         mask_tong = cv2.bitwise_or(mask_tong, mask_i)
-        x, y, bw, bh = cv2.boundingRect(mask_i)
-
-        pad = 12
-        x1, y1 = max(0, x - pad), max(0, y - pad)
-        x2, y2 = min(w, x + bw + pad), min(h, y + bh + pad)
-        anh_roi = anh_xu_ly[y1:y2, x1:x2]
-        mask_roi = mask_i[y1:y2, x1:x2]
-
-        mask_mau = tao_mask_mau(anh_roi, mask_roi, loai_qua=fruit_hint)
-        mask_vung_toi = tao_mask_vung_toi(anh_roi, mask_roi, loai_qua=fruit_hint)
-        mask_moc = tao_mask_moc(anh_roi, mask_roi, loai_qua=fruit_hint)
-
-        defect_raw = cv2.bitwise_or(cv2.bitwise_or(mask_mau, mask_vung_toi), mask_moc)
-        contour_info = phan_tich_contour_vung_hong(defect_raw, mask_roi, min_area_pct=min_pct)
-        defect_clean = contour_info["clean_mask"]
-
-        defect_tong[y1:y2, x1:x2] = cv2.bitwise_or(defect_tong[y1:y2, x1:x2], defect_clean)
-        offset = np.array([[[x1, y1]]], dtype=np.int32)
-        shifted_contours = [cnt + offset for cnt in contour_info["contours"]]
-        all_defect_contours.extend(shifted_contours)
-
-        brown_r = tinh_ty_le_mask(cv2.bitwise_and(mask_mau, defect_clean), mask_roi)
-        dark_r = tinh_ty_le_mask(cv2.bitwise_and(mask_vung_toi, defect_clean), mask_roi)
-        mold_r = tinh_ty_le_mask(cv2.bitwise_and(mask_moc, defect_clean), mask_roi)
-        total_r = contour_info["total_defect_ratio"]
-        max_r = contour_info["max_defect_ratio"]
-        n_def = contour_info["num_defects"]
-
-        penalty = (total_r * 1.4) + (max_r * 2.2) + (mold_r * 2.5)
-        score_i = int(np.clip(round(100 - penalty), 5, 100))
-
-        if score_i >= 75:
-            status_cv = "Tươi"
-        elif score_i >= 50:
-            status_cv = "Cần kiểm tra"
-        else:
-            status_cv = "Kém tươi"
+        surf = _phan_tich_be_mat_mot_qua(anh_xu_ly, mask_i, fruit_key=fruit_hint)
+        rx1, ry1, rx2, ry2 = surf["roi_box"]
+        defect_tong[ry1:ry2, rx1:rx2] = cv2.bitwise_or(
+            defect_tong[ry1:ry2, rx1:rx2], surf["defect_clean"]
+        )
+        all_defect_contours.extend(surf["shifted_contours"])
 
         per_fruit.append({
             "fruit_id": idx,
-            "bbox": (x, y, bw, bh),
-            "surface_score": score_i,
-            "status_cv": status_cv,
-            "brown_ratio": brown_r,
-            "dark_ratio": dark_r,
-            "mold_ratio": mold_r,
-            "total_defect_ratio": total_r,
-            "max_defect_ratio": max_r,
-            "num_defects": n_def,
+            "bbox": surf["bbox"],
+            "surface_score": surf["surface_score"],
+            "status_cv": surf["status_cv"],
+            "brown_ratio": surf["brown_ratio"],
+            "dark_ratio": surf["dark_ratio"],
+            "mold_ratio": surf["mold_ratio"],
+            "total_defect_ratio": surf["total_defect_ratio"],
+            "max_defect_ratio": surf["max_defect_ratio"],
+            "num_defects": surf["num_defects"],
         })
 
     worst = min(per_fruit, key=lambda item: item["surface_score"])
@@ -1296,7 +1661,7 @@ def analyze_opencv_features(
 
 
 # =========================================================
-# PHẦN 4: PHÂN TÍCH TỔNG HỢP HYBRID AI (EFFICIENTNETV2B0 + OPENCV)
+# PHẦN 4: PHÂN TÍCH TỔNG HỢP HYBRID AI 3 TẦNG (YOLO + CNN + OPENCV)
 # =========================================================
 def analyze_fruit_image(
     image: Image.Image,
@@ -1308,12 +1673,13 @@ def analyze_fruit_image(
     multi_fruit="auto",
 ):
     """
-    Hybrid AI:
-    1) Kiểm tra ảnh rỗng / đơn sắc / không hợp lệ -> báo 'Không nhận dc ảnh'.
-    2) Chạy EfficientNetV2B0 (TTA 4 góc) để nhận diện loại quả & xác suất tươi/hỏng.
-    3) Truyền đúng loại quả vào nhánh OpenCV (GrabCut + HSV/LAB + Contour) để đo vùng thâm/mốc.
-       Nếu OpenCV không tìm thấy quả nào hoặc độ tin cậy quá thấp -> báo 'Không nhận dc ảnh'.
-    4) Tổng hợp 70% Deep Learning + 30% OpenCV Surface Score.
+    Pipeline Hybrid AI 3 tầng:
+    0) Lọc nhanh ảnh rỗng / đơn sắc / quá tối -> báo 'Không nhận dc ảnh'.
+    1) Định vị từng quả (YOLO-First + Local GrabCut -> tự động lùi về GrabCut toàn khung nếu cần).
+    2) Suy luận EfficientNetV2B0 theo lô (Batch TTA) cho TỪNG QUẢ riêng biệt,
+       tích hợp cổng lọc NonFruit / OOD và đối chiếu chéo YOLO – CNN (Cross-Check).
+    3) Phân tích bề mặt OpenCV chuyên biệt theo đúng loại quả của từng đối tượng,
+       hợp nhất 70% Deep Learning + 30% OpenCV Surface Score và trực quan hóa bản đồ tổng hợp.
     """
     if image is None:
         return _tao_ket_qua_khong_nhan_duoc_anh(None, "Không có dữ liệu ảnh đầu vào.")
@@ -1325,213 +1691,397 @@ def analyze_fruit_image(
     if is_empty:
         return _tao_ket_qua_khong_nhan_duoc_anh(rgb_image, empty_reason)
 
+    # Giải nén bundle (vẫn hỗ trợ trường hợp truyền thẳng tf.keras.Model cũ)
+    if isinstance(model, dict):
+        cnn_model = model["cnn"]
+        yolo_model = model.get("yolo")
+        yolo_is_custom = model.get("yolo_is_custom", False)
+    else:
+        cnn_model = model
+        yolo_model = None
+        yolo_is_custom = False
+
     class_names = preprocess if isinstance(preprocess, (list, tuple)) else DEFAULT_CLASS_NAMES
-
-    # 1. Suy luận Deep Learning bằng EfficientNetV2B0 (TTA 4 góc)
-    probs = _predict_probs_tta(model, rgb_image)
-    raw_max_prob_pct = float(np.max(probs)) * 100.0
-    norm_entropy = _tinh_entropy_chuan_hoa(probs)
-
-    top3_idx = np.argsort(probs)[::-1][:3]
-    top3 = [(class_names[int(i)], round(float(probs[int(i)]) * 100.0, 1)) for i in top3_idx]
-
-    # Xác định loại quả từ mô hình (hoặc từ lựa chọn thủ công)
-    fresh_total = sum(float(probs[i]) for i, c in enumerate(class_names) if c.lower().startswith("fresh")) * 100.0
-    rotten_total = sum(float(probs[i]) for i, c in enumerate(class_names) if c.lower().startswith("rotten")) * 100.0
-
     manual_key = _normalize_fruit_key(fruit_type) if fruit_type != "Tự động nhận diện" else None
 
-    if manual_key:
-        idx_f = next(
-            (i for i, c in enumerate(class_names)
-             if c.lower().startswith("fresh") and _normalize_fruit_key(c) == manual_key),
-            None
-        )
-        idx_r = next(
-            (i for i, c in enumerate(class_names)
-             if c.lower().startswith("rotten") and _normalize_fruit_key(c) == manual_key),
-            None
-        )
-        if idx_f is not None and idx_r is not None:
-            pf, pr = float(probs[idx_f]), float(probs[idx_r])
-            pair_sum = pf + pr + 1e-8
-            is_fresh_pred = pf >= pr
-            status_raw = "Fresh" if is_fresh_pred else "Rotten"
-            raw_label = class_names[idx_f if is_fresh_pred else idx_r]
-            fruit_key = manual_key
-            confidence = int(round(max(pf, pr) / pair_sum * 100.0))
-            ai_fresh_score = (pf / pair_sum) * 100.0
-            rotten_prob = (pr / pair_sum) * 100.0
-        else:
-            pred_idx = int(np.argmax(probs))
-            raw_label = class_names[pred_idx]
-            status_raw, fruit_key = _parse_class_label(raw_label)
-            is_fresh_pred = (status_raw == "Fresh")
-            confidence = int(round(float(probs[pred_idx]) * 100.0))
-            ai_fresh_score = fresh_total if is_fresh_pred else max(0.0, 100.0 - rotten_total)
-            rotten_prob = rotten_total
-    else:
-        pred_idx = int(np.argmax(probs))
-        raw_label = class_names[pred_idx]
-        status_raw, fruit_key = _parse_class_label(raw_label)
-        is_fresh_pred = (status_raw == "Fresh")
-        confidence = int(round(float(probs[pred_idx]) * 100.0))
+    orig_w, orig_h = rgb_image.size
+    img_bgr_raw = cv2.cvtColor(np.array(rgb_image), cv2.COLOR_RGB2BGR)
+    work_size = 380 if multi_fruit is False else 460
+    anh_xu_ly = tien_xu_ly_anh(img_bgr_raw, kich_thuoc=work_size)
+    h, w = anh_xu_ly.shape[:2]
 
-        idx_f = next(
-            (i for i, c in enumerate(class_names)
-             if c.lower().startswith("fresh") and _normalize_fruit_key(c) == fruit_key),
-            None
-        )
-        idx_r = next(
-            (i for i, c in enumerate(class_names)
-             if c.lower().startswith("rotten") and _normalize_fruit_key(c) == fruit_key),
-            None
-        )
-        if idx_f is not None and idx_r is not None:
-            pf, pr = float(probs[idx_f]), float(probs[idx_r])
-            pair_sum = pf + pr + 1e-8
-            ai_fresh_score = (pf / pair_sum) * 100.0
-            rotten_prob = (pr / pair_sum) * 100.0
-        else:
-            ai_fresh_score = fresh_total if is_fresh_pred else max(0.0, 100.0 - rotten_total)
-            rotten_prob = rotten_total
+    # ---------------------------------------------------------
+    # TẦNG 1: ĐỊNH VỊ ĐỐI TƯỢNG (YOLO-FIRST -> FALLBACK GRABCUT)
+    # ---------------------------------------------------------
+    candidates = []
+    strong_non_fruit = False
+    used_yolo = False
 
-    # Kiểm tra nhanh ảnh ngoài phân bố (AI quá mơ hồ)
-    if (
-        status_raw == "Other"
-        or raw_max_prob_pct < NO_FRUIT_MIN_CONF_PCT
-        or norm_entropy > NO_FRUIT_MAX_ENTROPY
-    ):
-        return _tao_ket_qua_khong_nhan_duoc_anh(
-            rgb_image,
-            reason="Không tìm thấy hoa quả rõ ràng hoặc ảnh không thuộc 6 loại quả hỗ trợ.",
-            raw_label=raw_label,
-            top3=top3,
-            confidence=int(round(raw_max_prob_pct)),
+    if yolo_model is not None:
+        yolo_boxes, strong_non_fruit = _detect_candidates_yolo(
+            anh_xu_ly,
+            yolo_model,
+            yolo_is_custom=yolo_is_custom,
+            multi_fruit=multi_fruit,
         )
+        if yolo_boxes:
+            used_yolo = True
+            for yb in yolo_boxes:
+                mask_i = _segment_fruit_inside_box(anh_xu_ly, yb["bbox"])
+                candidates.append({
+                    "mask": mask_i,
+                    "bbox_xyxy": yb["bbox"],
+                    "yolo_label": yb["yolo_label"],
+                    "yolo_fruit": yb["yolo_fruit"],
+                    "yolo_conf": yb["yolo_conf"],
+                })
 
-    # 2. Phân tích định lượng bề mặt bằng OpenCV (cho phép trả về 0 quả)
-    cv_stats = analyze_opencv_features(
-        rgb_image,
-        fruit_hint=fruit_key,
-        multi_fruit=multi_fruit,
-        allow_empty=True,
-    )
+    if not candidates:
+        fallback_masks = phan_doan_nhieu_qua(
+            anh_xu_ly,
+            multi_fruit=multi_fruit,
+            allow_empty=True,
+        )
+        for mask_i in fallback_masks:
+            x, y, bw, bh = cv2.boundingRect(mask_i)
+            candidates.append({
+                "mask": mask_i,
+                "bbox_xyxy": (x, y, x + bw, y + bh),
+                "yolo_label": None,
+                "yolo_fruit": None,
+                "yolo_conf": None,
+            })
 
-    # Nếu OpenCV không phát hiện được quả hợp lệ nào:
-    # - Với ảnh có độ tin cậy rất cao (>= 85%), vẫn giữ dự phòng phân tích toàn khung
-    #   (tránh từ chối nhầm ảnh chụp quá cận cảnh quả).
-    # - Còn lại trả về 'Không nhận dc ảnh'.
-    if cv_stats["fruit_count"] == 0:
-        if raw_max_prob_pct < 85.0:
+    # Nếu cả YOLO và GrabCut đều không tách được đối tượng:
+    # Kiểm tra CNN toàn khung để cứu ảnh chụp cận cảnh (macro) khi AI rất chắc chắn (>= 85%)
+    if not candidates:
+        full_probs = _predict_batch_tta(cnn_model, [rgb_image])[0]
+        full_info = _interpret_probs(full_probs, class_names, manual_key=manual_key)
+        if (
+            (not full_info["is_valid_fruit"])
+            or strong_non_fruit
+            or full_info["raw_max_prob_pct"] < 85.0
+        ):
             return _tao_ket_qua_khong_nhan_duoc_anh(
                 rgb_image,
-                reason="Không phát hiện được đối tượng quả nào trong ảnh.",
-                raw_label=raw_label,
-                top3=top3,
-                confidence=int(round(raw_max_prob_pct)),
+                reason=full_info.get("reason") or "Không phát hiện được đối tượng quả nào trong ảnh.",
+                raw_label=full_info.get("raw_label", ""),
+                top3=full_info.get("top3", []),
+                confidence=int(round(full_info.get("raw_max_prob_pct", 0.0))),
             )
-        cv_stats = analyze_opencv_features(
-            rgb_image,
-            fruit_hint=fruit_key,
-            multi_fruit=multi_fruit,
-            allow_empty=False,
-        )
+        candidates.append({
+            "mask": np.ones((h, w), dtype=np.uint8) * 255,
+            "bbox_xyxy": (0, 0, w, h),
+            "yolo_label": None,
+            "yolo_fruit": None,
+            "yolo_conf": None,
+        })
 
-    # Lọc thêm ảnh trắng đen/tài liệu có độ bão hòa rất thấp nhưng softmax lỡ tự tin vừa phải
-    if cv_stats["mean_sat"] < 22.0 and raw_max_prob_pct < 70.0:
-        return _tao_ket_qua_khong_nhan_duoc_anh(
-            rgb_image,
-            reason="Ảnh thiếu sắc tố đặc trưng của hoa quả (có thể là tài liệu hoặc ảnh xám).",
-            raw_label=raw_label,
-            top3=top3,
-            confidence=int(round(raw_max_prob_pct)),
-        )
+    # ---------------------------------------------------------
+    # TẦNG 2: CROP TỪ ẢNH GỐC ĐỘ PHÂN GIẢI CAO & CHẠY BATCH CNN
+    # ---------------------------------------------------------
+    sx, sy = orig_w / float(w), orig_h / float(h)
+    pil_crops = []
+    for cand in candidates:
+        x1, y1, x2, y2 = cand["bbox_xyxy"]
+        bw, bh = x2 - x1, y2 - y1
+        px, py = int(bw * 0.06), int(bh * 0.06)
+        ox1 = max(0, int((x1 - px) * sx))
+        oy1 = max(0, int((y1 - py) * sy))
+        ox2 = min(orig_w, int((x2 + px) * sx))
+        oy2 = min(orig_h, int((y2 + py) * sy))
+        pil_crops.append(rgb_image.crop((ox1, oy1, max(ox1 + 1, ox2), max(oy1 + 1, oy2))))
 
-    detected_fruit = FRUIT_DISPLAY_MAP.get(
-        fruit_key,
-        fruit_type if fruit_type != "Tự động nhận diện" else f"❓ {raw_label}"
-    )
+    batch_probs = _predict_batch_tta(cnn_model, pil_crops)
 
-    brown_ratio = cv_stats["brown_ratio"]
-    dark_ratio = cv_stats["dark_ratio"]
-    mold_ratio = cv_stats["mold_ratio"]
-    total_defect_ratio = cv_stats["total_defect_ratio"]
-    max_defect_ratio = cv_stats["max_defect_ratio"]
-    num_defects = cv_stats["num_defects"]
-    surface_score = cv_stats["surface_score"]
-    fruit_count = cv_stats["fruit_count"]
-    per_fruit = cv_stats["per_fruit"]
-
-    # 3. Điểm Độ Tươi Tổng Hợp: 70% EfficientNetV2B0 + 30% OpenCV Surface Score
-    freshness_index = int(np.clip(round(0.70 * ai_fresh_score + 0.30 * surface_score), 1, 100))
-
+    # ---------------------------------------------------------
+    # TẦNG 3: PHÂN TÍCH OPENCV TỪNG QUẢ + CROSS-CHECK + HỢP NHẤT
+    # ---------------------------------------------------------
     conf_threshold = 85 if strict else 65
     brown_limit = 14.0 if strict else 22.0
     mold_limit = 3.0 if strict else 6.0
 
+    mask_tong = np.zeros((h, w), dtype=np.uint8)
+    defect_tong = np.zeros((h, w), dtype=np.uint8)
+    all_defect_contours = []
+    valid_fruits = []
+    valid_masks = []
+    rejected_infos = []
+
+    for cand, probs in zip(candidates, batch_probs):
+        ai = _interpret_probs(probs, class_names, manual_key=manual_key)
+        if not ai["is_valid_fruit"]:
+            rejected_infos.append(ai)
+            continue
+
+        fruit_key = ai["fruit_key"]
+        mask_i = cand["mask"]
+
+        # Đối chiếu chéo YOLO – CNN (kế thừa cơ chế kiểm chứng chéo từ xla_ck.py)
+        yolo_fruit = cand["yolo_fruit"]
+        yolo_cnn_conflict = (
+            manual_key is None
+            and yolo_fruit is not None
+            and fruit_key is not None
+            and yolo_fruit != fruit_key
+            and ai["confidence"] < 90
+        )
+
+        # Phân tích OpenCV cục bộ theo đúng loại quả của từng đối tượng
+        surf = _phan_tich_be_mat_mot_qua(anh_xu_ly, mask_i, fruit_key=fruit_key)
+        rx1, ry1, rx2, ry2 = surf["roi_box"]
+
+        surface_score = surf["surface_score"]
+        brown_r = surf["brown_ratio"]
+        dark_r = surf["dark_ratio"]
+        mold_r = surf["mold_ratio"]
+        total_r = surf["total_defect_ratio"]
+        max_r = surf["max_defect_ratio"]
+        n_def = surf["num_defects"]
+
+        conflict_penalty = 12 if yolo_cnn_conflict else 0
+        freshness_idx = int(np.clip(
+            round(0.70 * ai["ai_fresh_score"] + 0.30 * surface_score - conflict_penalty),
+            1,
+            100,
+        ))
+
+        if (
+            not yolo_cnn_conflict
+            and ai["is_fresh_pred"]
+            and ai["confidence"] >= conf_threshold
+            and brown_r < brown_limit
+            and mold_r < mold_limit
+        ):
+            st_i, is_fresh_i = "Tươi", True
+        elif yolo_cnn_conflict or ai["is_fresh_pred"] or (freshness_idx >= 48 and ai["rotten_prob"] < 75):
+            st_i, is_fresh_i = "Cần kiểm tra", False
+        else:
+            st_i, is_fresh_i = "Kém tươi", False
+
+        mask_tong = cv2.bitwise_or(mask_tong, mask_i)
+        defect_tong[ry1:ry2, rx1:rx2] = cv2.bitwise_or(
+            defect_tong[ry1:ry2, rx1:rx2], surf["defect_clean"]
+        )
+        all_defect_contours.extend(surf["shifted_contours"])
+
+        valid_masks.append(mask_i)
+        valid_fruits.append({
+            "fruit_id": len(valid_fruits) + 1,
+            "fruit_key": fruit_key,
+            "fruit_name": FRUIT_DISPLAY_MAP.get(
+                fruit_key,
+                fruit_type if fruit_type != "Tự động nhận diện" else f"❓ {ai['raw_label']}",
+            ),
+            "raw_label": ai["raw_label"],
+            "top3": ai["top3"],
+            "bbox": surf["bbox"],
+            "bbox_xyxy": cand["bbox_xyxy"],
+            "status": st_i,
+            "status_cv": surf["status_cv"],
+            "is_fresh": is_fresh_i,
+            "confidence": ai["confidence"],
+            "freshness_index": freshness_idx,
+            "surface_score": surface_score,
+            "brown_ratio": brown_r,
+            "dark_ratio": dark_r,
+            "mold_ratio": mold_r,
+            "total_defect_ratio": total_r,
+            "max_defect_ratio": max_r,
+            "num_defects": n_def,
+            "yolo_label": cand["yolo_label"],
+            "yolo_conf": cand["yolo_conf"],
+            "yolo_cnn_conflict": yolo_cnn_conflict,
+        })
+
+    if not valid_fruits:
+        best_rej = max(
+            rejected_infos,
+            key=lambda d: d.get("raw_max_prob_pct", 0.0),
+            default={},
+        )
+        return _tao_ket_qua_khong_nhan_duoc_anh(
+            rgb_image,
+            reason=best_rej.get("reason") or "Không tìm thấy hoa quả hợp lệ trong ảnh.",
+            raw_label=best_rej.get("raw_label", ""),
+            top3=best_rej.get("top3", []),
+            confidence=int(round(best_rej.get("raw_max_prob_pct", 0.0))),
+        )
+
+    # Lọc thêm ảnh trắng đen/tài liệu có độ bão hòa rất thấp nhưng softmax lỡ tự tin vừa phải
+    img_hsv = cv2.cvtColor(anh_xu_ly, cv2.COLOR_BGR2HSV)
+    hue_vals = img_hsv[:, :, 0][mask_tong > 0]
+    sat_vals = img_hsv[:, :, 1][mask_tong > 0]
+    mean_sat = float(np.mean(sat_vals)) if len(sat_vals) > 0 else 0.0
+    std_hue = float(np.std(hue_vals)) if len(hue_vals) > 0 else 15.0
+    max_conf_all = max(f["confidence"] for f in valid_fruits)
+
+    if mean_sat < 22.0 and max_conf_all < 70:
+        return _tao_ket_qua_khong_nhan_duoc_anh(
+            rgb_image,
+            reason="Ảnh thiếu sắc tố đặc trưng của hoa quả (có thể là tài liệu hoặc ảnh xám).",
+            raw_label=valid_fruits[0]["raw_label"],
+            top3=valid_fruits[0]["top3"],
+            confidence=max_conf_all,
+        )
+
+    # Tổng hợp theo nguyên tắc an toàn thực phẩm: ưu tiên cảnh báo theo quả xấu nhất
+    status_rank = {"Kém tươi": 0, "Cần kiểm tra": 1, "Tươi": 2}
+    worst = min(valid_fruits, key=lambda f: (status_rank[f["status"]], f["freshness_index"]))
+
+    unique_names = list(dict.fromkeys(f["fruit_name"] for f in valid_fruits))
+    detected_fruit = unique_names[0] if len(unique_names) == 1 else " · ".join(unique_names)
+    total_defects_all = sum(f["num_defects"] for f in valid_fruits)
+
+    # ---------------------------------------------------------
+    # TRỰC QUAN HÓA KẾT HỢP (TÁCH NỀN + VẾT THÂM + VIỀN + NHÃN)
+    # ---------------------------------------------------------
+    img_vis_rgb = cv2.cvtColor(anh_xu_ly, cv2.COLOR_BGR2RGB)
+    segmented_vis = cv2.bitwise_and(img_vis_rgb, img_vis_rgb, mask=mask_tong)
+    faded_bg = (img_vis_rgb * 0.25).astype(np.uint8)
+    bg_part = cv2.bitwise_and(faded_bg, faded_bg, mask=cv2.bitwise_not(mask_tong))
+    base_vis = cv2.add(segmented_vis, bg_part)
+
+    overlay = base_vis.copy()
+    overlay[defect_tong > 0] = [235, 35, 35]
+    visual_analysis = cv2.addWeighted(base_vis, 0.58, overlay, 0.42, 0)
+
+    cv2.drawContours(visual_analysis, all_defect_contours, -1, (255, 215, 0), 1)
+
+    if len(valid_fruits) == 1:
+        info = valid_fruits[0]
+        if info["status"] == "Tươi":
+            border_color = (46, 204, 113)
+        elif info["status"] == "Cần kiểm tra":
+            border_color = (243, 156, 18)
+        else:
+            border_color = (231, 76, 60)
+
+        cnts_one, _ = cv2.findContours(valid_masks[0], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(visual_analysis, cnts_one, -1, border_color, 2)
+
+        if used_yolo:
+            x1, y1, x2, y2 = info["bbox_xyxy"]
+            cv2.rectangle(visual_analysis, (x1, y1), (x2, y2), border_color, 1)
+
+        # Đánh số #1..#5 tại tâm 5 vết thâm lớn nhất
+        sorted_all_defects = sorted(all_defect_contours, key=cv2.contourArea, reverse=True)
+        for idx, cnt in enumerate(sorted_all_defects[:5], start=1):
+            M = cv2.moments(cnt)
+            if M["m00"] > 0:
+                cx = int(M["m10"] / M["m00"])
+                cy = int(M["m01"] / M["m00"])
+                cv2.putText(
+                    visual_analysis,
+                    f"#{idx}",
+                    (max(4, cx - 8), max(14, cy + 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42,
+                    (255, 255, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+    else:
+        for mask_i, info in zip(valid_masks, valid_fruits):
+            if info["status"] == "Tươi":
+                border_color = (46, 204, 113)
+            elif info["status"] == "Cần kiểm tra":
+                border_color = (243, 156, 18)
+            else:
+                border_color = (231, 76, 60)
+
+            cnts_i, _ = cv2.findContours(mask_i, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(visual_analysis, cnts_i, -1, border_color, 2)
+
+            x1, y1, x2, y2 = info["bbox_xyxy"]
+            if used_yolo:
+                cv2.rectangle(visual_analysis, (x1, y1), (x2, y2), border_color, 1)
+
+            label = f"Q{info['fruit_id']}: {info['freshness_index']}"
+            if info["yolo_cnn_conflict"]:
+                label += " (!)"
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            lx = max(2, min(w - tw - 6, x1 + 2))
+            ly = max(th + 6, y1 + th + 4)
+
+            cv2.rectangle(visual_analysis, (lx - 2, ly - th - 4), (lx + tw + 3, ly + 3), (20, 20, 20), -1)
+            cv2.putText(
+                visual_analysis,
+                label,
+                (lx, ly),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                border_color,
+                1,
+                cv2.LINE_AA,
+            )
+
     # Đánh giá sắc tố & bề mặt chi tiết
-    if cv_stats["mean_sat"] >= 110 and brown_ratio < 10:
+    if mean_sat >= 110 and worst["brown_ratio"] < 10:
         color_eval = "Tươi sáng, sắc tố bão hòa tốt"
-    elif brown_ratio < 20:
+    elif worst["brown_ratio"] < 20:
         color_eval = "Khá đồng đều, có điểm sẫm nhẹ"
     else:
         color_eval = "Sẫm màu, biến đổi sắc tố rõ rệt"
 
-    if surface_score >= 82:
-        surface_eval = f"Căng mịn, khỏe khoắn ({surface_score}/100 điểm)"
-    elif surface_score >= 60:
-        surface_eval = f"Có vết thâm/nhăn nhẹ ({surface_score}/100 điểm)"
+    if worst["surface_score"] >= 82:
+        surface_eval = f"Căng mịn, khỏe khoắn ({worst['surface_score']}/100 điểm)"
+    elif worst["surface_score"] >= 60:
+        surface_eval = f"Có vết thâm/nhăn nhẹ ({worst['surface_score']}/100 điểm)"
     else:
-        surface_eval = f"Nhiều vùng thâm/dập nát ({surface_score}/100 điểm)"
+        surface_eval = f"Nhiều vùng thâm/dập nát ({worst['surface_score']}/100 điểm)"
 
-    base_result = {
-        "raw_label": raw_label,
-        "top3": top3,
-        "fruit": detected_fruit,
-        "confidence": confidence,
-        "freshness_index": freshness_index,
-        "surface_score": surface_score,
-        "color": color_eval,
-        "surface": surface_eval,
-        "brown_ratio": brown_ratio,
-        "dark_ratio": dark_ratio,
-        "mold_ratio": mold_ratio,
-        "total_defect_ratio": total_defect_ratio,
-        "max_defect_ratio": max_defect_ratio,
-        "num_defects": num_defects,
-        "fruit_count": fruit_count,
-        "per_fruit": per_fruit,
-        "visual_analysis": cv_stats["visual_analysis"],
-    }
-
-    # 4. Phân tầng quyết định cuối cùng & tư vấn theo đúng loại quả
-    meta = FRUIT_ADVICE_MAP.get(fruit_key)
-
-    if is_fresh_pred and confidence >= conf_threshold and brown_ratio < brown_limit and mold_ratio < mold_limit:
-        status = "Tươi"
-        is_fresh = True
+    # Phân tầng tư vấn theo đúng loại quả
+    meta = FRUIT_ADVICE_MAP.get(worst["fruit_key"])
+    if worst["status"] == "Tươi":
         preservation = meta["fresh_preserve"] if meta else "5 - 7 ngày (Ngăn mát 2°C – 4°C)"
         advice = meta["fresh_advice"] if meta else "Hoa quả đạt độ tươi chuẩn, vỏ căng và tỷ lệ vùng sẫm màu thấp."
         culinary = meta["fresh_culinary"] if meta else "Thưởng thức tươi trực tiếp, làm salad hoặc ép lạnh."
-    elif is_fresh_pred or (freshness_index >= 48 and rotten_prob < 75):
-        status = "Cần kiểm tra"
-        is_fresh = False
+    elif worst["status"] == "Cần kiểm tra":
         preservation = meta["warn_preserve"] if meta else "1 - 3 ngày (Ưu tiên dùng sớm)"
-        advice = meta["warn_advice"] if meta else f"Phát hiện {brown_ratio}% diện tích vỏ sẫm màu. Nên kiểm tra bằng tay và ưu tiên dùng sớm."
+        advice = meta["warn_advice"] if meta else f"Phát hiện {worst['brown_ratio']}% diện tích vỏ sẫm màu. Nên kiểm tra bằng tay và ưu tiên dùng sớm."
         culinary = meta["warn_culinary"] if meta else "Thích hợp xay sinh tố, làm sữa chua dầm hoặc nướng bánh."
     else:
-        status = "Kém tươi"
-        is_fresh = False
         preservation = meta["rotten_preserve"] if meta else "Dùng ngay / Loại bỏ phần hỏng"
         advice = meta["rotten_advice"] if meta else "Phát hiện dấu hiệu hư hỏng hoặc thâm nhũn rõ rệt. Cần loại bỏ phần hỏng trước khi sử dụng."
         culinary = meta["rotten_culinary"] if meta else "Không khuyến nghị chế biến nếu đã hỏng nặng hoặc có mùi lạ."
 
+    if len(valid_fruits) > 1:
+        n_fresh = sum(1 for f in valid_fruits if f["status"] == "Tươi")
+        n_warn = sum(1 for f in valid_fruits if f["status"] == "Cần kiểm tra")
+        n_bad = sum(1 for f in valid_fruits if f["status"] == "Kém tươi")
+        advice = (
+            f"[Phát hiện {len(valid_fruits)} quả: {n_fresh} Tươi · "
+            f"{n_warn} Cần kiểm tra · {n_bad} Kém tươi] " + advice
+        )
+
+    if any(f["yolo_cnn_conflict"] for f in valid_fruits):
+        advice += " (Lưu ý: Có độ lệch nhận diện giữa YOLO và CNN, nên kiểm tra trực quan thêm.)"
+
     return {
-        **base_result,
-        "status": status,
-        "is_fresh": is_fresh,
+        "raw_label": worst["raw_label"],
+        "top3": worst["top3"],
+        "fruit": detected_fruit,
+        "status": worst["status"],
+        "is_fresh": worst["is_fresh"],
+        "confidence": worst["confidence"],
+        "freshness_index": worst["freshness_index"],
+        "surface_score": worst["surface_score"],
+        "color": color_eval,
+        "surface": surface_eval,
+        "brown_ratio": worst["brown_ratio"],
+        "dark_ratio": worst["dark_ratio"],
+        "mold_ratio": worst["mold_ratio"],
+        "total_defect_ratio": worst["total_defect_ratio"],
+        "max_defect_ratio": worst["max_defect_ratio"],
+        "num_defects": total_defects_all,
+        "fruit_count": len(valid_fruits),
+        "per_fruit": valid_fruits,
+        "mean_sat": round(mean_sat, 1),
+        "std_hue": round(std_hue, 1),
         "preservation": preservation,
         "advice": advice,
         "culinary": culinary,
+        "visual_analysis": Image.fromarray(visual_analysis),
     }
+
