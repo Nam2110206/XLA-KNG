@@ -8,12 +8,14 @@ from PIL import Image
 import tensorflow as tf
 
 # Nạp tùy chọn Ultralytics YOLO (không gây lỗi nếu môi trường chưa cài)
+YOLO_IMPORT_ERR = ""
 try:
     from ultralytics import YOLO
     HAS_YOLO = True
-except ImportError:
+except Exception as e:
     YOLO = None
     HAS_YOLO = False
+    YOLO_IMPORT_ERR = str(e)
 
 # =========================================================
 # CẤU HÌNH ĐƯỜNG DẪN MODEL & NHÃN (EFFICIENTNETV2B0 + YOLOV8)
@@ -264,7 +266,11 @@ def load_freshness_model(device=None, enable_yolo=True):
 
     if enable_yolo:
         if not HAS_YOLO:
-            yolo_status = "missing_ultralytics"
+            yolo_status = (
+                f"missing_ultralytics ({YOLO_IMPORT_ERR})"
+                if YOLO_IMPORT_ERR
+                else "missing_ultralytics"
+            )
         else:
             yolo_path = next((p for p in YOLO_CANDIDATES if os.path.exists(p)), None)
             if yolo_path is None and YOLO_URL:
@@ -578,6 +584,9 @@ def _tao_ket_qua_khong_nhan_duoc_anh(
         "preservation": "Không áp dụng",
         "advice": detail_advice,
         "culinary": "Chưa có gợi ý chế biến do không phát hiện được quả.",
+        "detector": "Không phát hiện quả",
+        "used_yolo": False,
+        "yolo_status": "",
         "visual_analysis": _tao_anh_canh_bao_khong_qua(rgb_image),
     }
 
@@ -1705,6 +1714,64 @@ def analyze_opencv_features(
     }
 
 
+
+def _tao_danh_gia_rieng_mot_qua(
+    fruit_key,
+    status: str,
+    surface_score: int,
+    brown_ratio: float,
+    mean_sat: float,
+    yolo_cnn_conflict: bool = False,
+):
+    """Sinh nhận xét màu sắc, bề mặt, bảo quản, khuyến nghị và chế biến riêng cho từng quả."""
+    if mean_sat >= 110 and brown_ratio < 10:
+        color_eval = "Tươi sáng, sắc tố bão hòa tốt"
+    elif brown_ratio < 20:
+        color_eval = "Khá đồng đều, có điểm sẫm nhẹ"
+    else:
+        color_eval = "Sẫm màu, biến đổi sắc tố rõ rệt"
+
+    if surface_score >= 82:
+        surface_eval = f"Căng mịn, khỏe khoắn ({surface_score}/100 điểm)"
+    elif surface_score >= 60:
+        surface_eval = f"Có vết thâm/nhăn nhẹ ({surface_score}/100 điểm)"
+    else:
+        surface_eval = f"Nhiều vùng thâm/dập nát ({surface_score}/100 điểm)"
+
+    meta = FRUIT_ADVICE_MAP.get(fruit_key)
+    if status == "Tươi":
+        preservation = meta["fresh_preserve"] if meta else "5 - 7 ngày (Ngăn mát 2°C – 4°C)"
+        advice = meta["fresh_advice"] if meta else "Hoa quả đạt độ tươi chuẩn, vỏ căng và tỷ lệ vùng sẫm màu thấp."
+        culinary = meta["fresh_culinary"] if meta else "Thưởng thức tươi trực tiếp, làm salad hoặc ép lạnh."
+    elif status == "Cần kiểm tra":
+        preservation = meta["warn_preserve"] if meta else "1 - 3 ngày (Ưu tiên dùng sớm)"
+        advice = (
+            meta["warn_advice"]
+            if meta
+            else f"Phát hiện {brown_ratio}% diện tích vỏ sẫm màu. Nên kiểm tra bằng tay và ưu tiên dùng sớm."
+        )
+        culinary = meta["warn_culinary"] if meta else "Thích hợp xay sinh tố, làm sữa chua dầm hoặc nướng bánh."
+    else:
+        preservation = meta["rotten_preserve"] if meta else "Dùng ngay / Loại bỏ phần hỏng"
+        advice = (
+            meta["rotten_advice"]
+            if meta
+            else "Phát hiện dấu hiệu hư hỏng hoặc thâm nhũn rõ rệt. Cần loại bỏ phần hỏng trước khi sử dụng."
+        )
+        culinary = meta["rotten_culinary"] if meta else "Không khuyến nghị chế biến nếu đã hỏng nặng hoặc có mùi lạ."
+
+    if yolo_cnn_conflict:
+        advice += " (Lưu ý: Có độ lệch nhận diện giữa YOLO và CNN, nên kiểm tra trực quan thêm.)"
+
+    return {
+        "color": color_eval,
+        "surface": surface_eval,
+        "preservation": preservation,
+        "advice": advice,
+        "culinary": culinary,
+    }
+
+
 # =========================================================
 # PHẦN 4: PHÂN TÍCH TỔNG HỢP HYBRID AI 3 TẦNG (YOLO + CNN + OPENCV)
 # =========================================================
@@ -1852,6 +1919,7 @@ def analyze_fruit_image(
     brown_limit = 14.0 if strict else 22.0
     mold_limit = 3.0 if strict else 6.0
 
+    img_hsv = cv2.cvtColor(anh_xu_ly, cv2.COLOR_BGR2HSV)
     mask_tong = np.zeros((h, w), dtype=np.uint8)
     defect_tong = np.zeros((h, w), dtype=np.uint8)
     all_defect_contours = []
@@ -1917,6 +1985,20 @@ def analyze_fruit_image(
         )
         all_defect_contours.extend(surf["shifted_contours"])
 
+        hue_i = img_hsv[:, :, 0][mask_i > 0]
+        sat_i = img_hsv[:, :, 1][mask_i > 0]
+        mean_sat_i = round(float(np.mean(sat_i)), 1) if len(sat_i) > 0 else 0.0
+        std_hue_i = round(float(np.std(hue_i)), 1) if len(hue_i) > 0 else 15.0
+
+        desc_i = _tao_danh_gia_rieng_mot_qua(
+            fruit_key=fruit_key,
+            status=st_i,
+            surface_score=surface_score,
+            brown_ratio=brown_r,
+            mean_sat=mean_sat_i,
+            yolo_cnn_conflict=yolo_cnn_conflict,
+        )
+
         valid_masks.append(mask_i)
         valid_fruits.append({
             "fruit_id": len(valid_fruits) + 1,
@@ -1935,12 +2017,19 @@ def analyze_fruit_image(
             "confidence": ai["confidence"],
             "freshness_index": freshness_idx,
             "surface_score": surface_score,
+            "color": desc_i["color"],
+            "surface": desc_i["surface"],
+            "mean_sat": mean_sat_i,
+            "std_hue": std_hue_i,
             "brown_ratio": brown_r,
             "dark_ratio": dark_r,
             "mold_ratio": mold_r,
             "total_defect_ratio": total_r,
             "max_defect_ratio": max_r,
             "num_defects": n_def,
+            "preservation": desc_i["preservation"],
+            "advice": desc_i["advice"],
+            "culinary": desc_i["culinary"],
             "yolo_label": cand["yolo_label"],
             "yolo_conf": cand["yolo_conf"],
             "yolo_cnn_conflict": yolo_cnn_conflict,
@@ -1961,7 +2050,6 @@ def analyze_fruit_image(
         )
 
     # Lọc thêm ảnh trắng đen/tài liệu có độ bão hòa rất thấp nhưng softmax lỡ tự tin vừa phải
-    img_hsv = cv2.cvtColor(anh_xu_ly, cv2.COLOR_BGR2HSV)
     hue_vals = img_hsv[:, :, 0][mask_tong > 0]
     sat_vals = img_hsv[:, :, 1][mask_tong > 0]
     mean_sat = float(np.mean(sat_vals)) if len(sat_vals) > 0 else 0.0
@@ -2012,9 +2100,27 @@ def analyze_fruit_image(
         cnts_one, _ = cv2.findContours(valid_masks[0], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(visual_analysis, cnts_one, -1, border_color, 2)
 
+        x1, y1, x2, y2 = info["bbox_xyxy"]
         if used_yolo:
-            x1, y1, x2, y2 = info["bbox_xyxy"]
             cv2.rectangle(visual_analysis, (x1, y1), (x2, y2), border_color, 1)
+
+        label = f"Q{info['fruit_id']}: {info['freshness_index']}"
+        if info["yolo_cnn_conflict"]:
+            label += " (!)"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+        lx = max(2, min(w - tw - 6, x1 + 2))
+        ly = max(th + 6, y1 + th + 4)
+        cv2.rectangle(visual_analysis, (lx - 2, ly - th - 4), (lx + tw + 3, ly + 3), (20, 20, 20), -1)
+        cv2.putText(
+            visual_analysis,
+            label,
+            (lx, ly),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            border_color,
+            1,
+            cv2.LINE_AA,
+        )
 
         # Đánh số #1..#5 tại tâm 5 vết thâm lớn nhất
         sorted_all_defects = sorted(all_defect_contours, key=cv2.contourArea, reverse=True)
@@ -2068,47 +2174,32 @@ def analyze_fruit_image(
                 cv2.LINE_AA,
             )
 
-    # Đánh giá sắc tố & bề mặt chi tiết
-    if mean_sat >= 110 and worst["brown_ratio"] < 10:
-        color_eval = "Tươi sáng, sắc tố bão hòa tốt"
-    elif worst["brown_ratio"] < 20:
-        color_eval = "Khá đồng đều, có điểm sẫm nhẹ"
-    else:
-        color_eval = "Sẫm màu, biến đổi sắc tố rõ rệt"
+    # Lấy thông tin mô tả của quả xấu nhất (ưu tiên cảnh báo an toàn thực phẩm)
+    color_eval = worst["color"]
+    surface_eval = worst["surface"]
+    preservation = worst["preservation"]
+    advice = worst["advice"]
+    culinary = worst["culinary"]
 
-    if worst["surface_score"] >= 82:
-        surface_eval = f"Căng mịn, khỏe khoắn ({worst['surface_score']}/100 điểm)"
-    elif worst["surface_score"] >= 60:
-        surface_eval = f"Có vết thâm/nhăn nhẹ ({worst['surface_score']}/100 điểm)"
-    else:
-        surface_eval = f"Nhiều vùng thâm/dập nát ({worst['surface_score']}/100 điểm)"
-
-    # Phân tầng tư vấn theo đúng loại quả
-    meta = FRUIT_ADVICE_MAP.get(worst["fruit_key"])
-    if worst["status"] == "Tươi":
-        preservation = meta["fresh_preserve"] if meta else "5 - 7 ngày (Ngăn mát 2°C – 4°C)"
-        advice = meta["fresh_advice"] if meta else "Hoa quả đạt độ tươi chuẩn, vỏ căng và tỷ lệ vùng sẫm màu thấp."
-        culinary = meta["fresh_culinary"] if meta else "Thưởng thức tươi trực tiếp, làm salad hoặc ép lạnh."
-    elif worst["status"] == "Cần kiểm tra":
-        preservation = meta["warn_preserve"] if meta else "1 - 3 ngày (Ưu tiên dùng sớm)"
-        advice = meta["warn_advice"] if meta else f"Phát hiện {worst['brown_ratio']}% diện tích vỏ sẫm màu. Nên kiểm tra bằng tay và ưu tiên dùng sớm."
-        culinary = meta["warn_culinary"] if meta else "Thích hợp xay sinh tố, làm sữa chua dầm hoặc nướng bánh."
-    else:
-        preservation = meta["rotten_preserve"] if meta else "Dùng ngay / Loại bỏ phần hỏng"
-        advice = meta["rotten_advice"] if meta else "Phát hiện dấu hiệu hư hỏng hoặc thâm nhũn rõ rệt. Cần loại bỏ phần hỏng trước khi sử dụng."
-        culinary = meta["rotten_culinary"] if meta else "Không khuyến nghị chế biến nếu đã hỏng nặng hoặc có mùi lạ."
+    n_fresh = sum(1 for f in valid_fruits if f["status"] == "Tươi")
+    n_warn = sum(1 for f in valid_fruits if f["status"] == "Cần kiểm tra")
+    n_bad = sum(1 for f in valid_fruits if f["status"] == "Kém tươi")
+    avg_freshness = round(float(np.mean([f["freshness_index"] for f in valid_fruits])), 1)
+    lot_summary = {
+        "total": len(valid_fruits),
+        "fresh": n_fresh,
+        "warn": n_warn,
+        "bad": n_bad,
+        "avg_freshness": avg_freshness,
+    }
 
     if len(valid_fruits) > 1:
-        n_fresh = sum(1 for f in valid_fruits if f["status"] == "Tươi")
-        n_warn = sum(1 for f in valid_fruits if f["status"] == "Cần kiểm tra")
-        n_bad = sum(1 for f in valid_fruits if f["status"] == "Kém tươi")
         advice = (
             f"[Phát hiện {len(valid_fruits)} quả: {n_fresh} Tươi · "
             f"{n_warn} Cần kiểm tra · {n_bad} Kém tươi] " + advice
         )
-
-    if any(f["yolo_cnn_conflict"] for f in valid_fruits):
-        advice += " (Lưu ý: Có độ lệch nhận diện giữa YOLO và CNN, nên kiểm tra trực quan thêm.)"
+        if any(f["yolo_cnn_conflict"] for f in valid_fruits) and not worst["yolo_cnn_conflict"]:
+            advice += " (Lưu ý: Có độ lệch nhận diện giữa YOLO và CNN, nên kiểm tra trực quan thêm.)"
 
     if used_yolo:
         detector_label = (
@@ -2117,8 +2208,9 @@ def analyze_fruit_image(
             else f"YOLOv8 COCO ({yolo_name or 'yolov8n.pt'}) + GrabCut cục bộ"
         )
     else:
-        if yolo_status == "missing_ultralytics":
-            detector_label = "GrabCut (chưa cài ultralytics)"
+        if yolo_status == "missing_ultralytics" or yolo_status.startswith("missing_ultralytics ("):
+            detail_err = yolo_status[len("missing_ultralytics"):].strip()
+            detector_label = f"GrabCut (chưa cài ultralytics{(' ' + detail_err) if detail_err else ''})"
         elif yolo_status not in ("ok", "disabled"):
             detector_label = f"GrabCut (lỗi nạp YOLO: {yolo_status})"
         elif yolo_model is not None:
@@ -2147,8 +2239,9 @@ def analyze_fruit_image(
         "num_defects": total_defects_all,
         "fruit_count": len(valid_fruits),
         "per_fruit": valid_fruits,
-        "mean_sat": round(mean_sat, 1),
-        "std_hue": round(std_hue, 1),
+        "lot_summary": lot_summary,
+        "mean_sat": worst["mean_sat"],
+        "std_hue": worst["std_hue"],
         "preservation": preservation,
         "advice": advice,
         "culinary": culinary,
