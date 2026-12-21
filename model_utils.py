@@ -32,6 +32,7 @@ YOLO_CANDIDATES = [
     os.path.join("models", "fruit_yolo_best.pt"),
     os.path.join("models", "best.pt"),
     "best.pt",
+    os.path.join("models", "yolov8n.pt"),
     "yolov8n.pt",
 ]
 
@@ -40,6 +41,9 @@ YOLO_CANDIDATES = [
 MODEL_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/fruit_model_inference.keras"
 LABELS_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/class_names.json"
 YOLO_URL = ""  # Có thể điền link GitHub Releases của file best.pt khi đã train YOLO
+
+# Phương án 1: Tự động tải yolov8n.pt (COCO) khi chưa có model YOLO custom
+AUTO_DOWNLOAD_YOLOV8N = True
 
 IMG_SIZE = (224, 224)
 NO_FRUIT_STATUS = "Không nhận dc ảnh"
@@ -222,7 +226,7 @@ def _detect_if_custom_yolo(yolo_model) -> bool:
 def load_freshness_model(device=None, enable_yolo=True):
     """
     Nạp mô hình EfficientNetV2B0 (.keras), danh sách nhãn (12 hoặc 13 lớp)
-    và mô hình YOLOv8 (nếu có sẵn trong dự án).
+    và mô hình YOLOv8 (ưu tiên custom best.pt; tự động tải yolov8n.pt ở Phương án 1 nếu chưa có).
     Trả về tuple 3 phần tử (model_bundle, class_names, device_name) để tương thích hoàn toàn với app.py.
     """
     model_path = next((p for p in MODEL_CANDIDATES if os.path.exists(p)), None)
@@ -255,22 +259,50 @@ def load_freshness_model(device=None, enable_yolo=True):
 
     yolo_model = None
     yolo_is_custom = False
-    if enable_yolo and HAS_YOLO:
-        yolo_path = next((p for p in YOLO_CANDIDATES if os.path.exists(p)), None)
-        if yolo_path is None and YOLO_URL:
-            target_yolo = YOLO_CANDIDATES[0]
-            try:
-                _download_if_missing(YOLO_URL, target_yolo)
-                yolo_path = target_yolo
-            except Exception:
-                yolo_path = None
+    yolo_name = ""
+    yolo_status = "disabled"
 
-        if yolo_path and os.path.exists(yolo_path):
-            try:
-                yolo_model = YOLO(yolo_path)
-                yolo_is_custom = _detect_if_custom_yolo(yolo_model)
-            except Exception:
-                yolo_model = None
+    if enable_yolo:
+        if not HAS_YOLO:
+            yolo_status = "missing_ultralytics"
+        else:
+            yolo_path = next((p for p in YOLO_CANDIDATES if os.path.exists(p)), None)
+            if yolo_path is None and YOLO_URL:
+                target_yolo = YOLO_CANDIDATES[0]
+                try:
+                    _download_if_missing(YOLO_URL, target_yolo)
+                    yolo_path = target_yolo
+                except Exception:
+                    yolo_path = None
+
+            if yolo_path and os.path.exists(yolo_path):
+                try:
+                    yolo_model = YOLO(yolo_path)
+                    yolo_is_custom = _detect_if_custom_yolo(yolo_model)
+                    yolo_name = os.path.basename(yolo_path)
+                    yolo_status = "ok"
+                except Exception as e:
+                    yolo_model = None
+                    yolo_status = f"load_error: {e}"
+            elif AUTO_DOWNLOAD_YOLOV8N:
+                try:
+                    os.makedirs("models", exist_ok=True)
+                    auto_path = os.path.join("models", "yolov8n.pt")
+                    yolo_model = YOLO(auto_path)
+                    yolo_is_custom = _detect_if_custom_yolo(yolo_model)
+                    yolo_name = "yolov8n.pt"
+                    yolo_status = "ok"
+                except Exception:
+                    try:
+                        yolo_model = YOLO("yolov8n.pt")
+                        yolo_is_custom = _detect_if_custom_yolo(yolo_model)
+                        yolo_name = "yolov8n.pt"
+                        yolo_status = "ok"
+                    except Exception as e:
+                        yolo_model = None
+                        yolo_status = f"download_error: {e}"
+            else:
+                yolo_status = "not_found"
 
     gpus = tf.config.list_physical_devices("GPU")
     device_name = "GPU" if gpus else "CPU"
@@ -278,6 +310,8 @@ def load_freshness_model(device=None, enable_yolo=True):
         "cnn": cnn_model,
         "yolo": yolo_model,
         "yolo_is_custom": yolo_is_custom,
+        "yolo_name": yolo_name,
+        "yolo_status": yolo_status,
     }
     return model_bundle, class_names, device_name
 
@@ -891,7 +925,7 @@ def _detect_candidates_yolo(anh_bgr, yolo_model, yolo_is_custom=False, conf=0.28
 def _segment_fruit_inside_box(anh_bgr, bbox):
     """
     Chạy GrabCut cục bộ ngay bên trong Bounding Box của YOLO (mở rộng nhẹ viền 8%)
-    để tách ranh giới quả chuẩn xác, loại sạch 4 góc nền thừa trước khi đo vết thâm.
+    rồi cắt gọn mask về đúng biên YOLO để tránh dính mép quả kế bên.
     """
     h, w = anh_bgr.shape[:2]
     x1, y1, x2, y2 = bbox
@@ -911,16 +945,15 @@ def _segment_fruit_inside_box(anh_bgr, bbox):
 
     if float(np.mean(nen_trang)) > 0.15:
         local_mask = np.where(nen_trang | nen_den, 0, 255).astype(np.uint8)
-    else:
+    elif rh >= 5 and rw >= 5:
         gc_mask = np.zeros((rh, rw), np.uint8)
         bgd = np.zeros((1, 65), np.float64)
         fgd = np.zeros((1, 65), np.float64)
-        inner_rect = (
-            max(1, x1 - rx1),
-            max(1, y1 - ry1),
-            max(2, min(rw - 2, bw)),
-            max(2, min(rh - 2, bh)),
-        )
+        ix = max(1, min(rw - 3, x1 - rx1))
+        iy = max(1, min(rh - 3, y1 - ry1))
+        iw = max(2, min(rw - 1 - ix, bw))
+        ih = max(2, min(rh - 1 - iy, bh))
+        inner_rect = (ix, iy, iw, ih)
         try:
             cv2.grabCut(roi, gc_mask, inner_rect, bgd, fgd, 3, cv2.GC_INIT_WITH_RECT)
             local_mask = np.where(
@@ -929,10 +962,22 @@ def _segment_fruit_inside_box(anh_bgr, bbox):
         except Exception:
             local_mask = np.zeros((rh, rw), dtype=np.uint8)
         local_mask[nen_trang | nen_den] = 0
+    else:
+        local_mask = np.zeros((rh, rw), dtype=np.uint8)
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     local_mask = cv2.morphologyEx(local_mask, cv2.MORPH_CLOSE, kernel)
     local_mask = cv2.morphologyEx(local_mask, cv2.MORPH_OPEN, kernel)
+
+    # Cắt gọn mask theo đúng khung chữ nhật YOLO để hạn chế lấn sang quả chạm cạnh
+    bx1 = max(0, x1 - rx1)
+    by1 = max(0, y1 - ry1)
+    bx2 = min(rw, x2 - rx1)
+    by2 = min(rh, y2 - ry1)
+    if bx2 > bx1 and by2 > by1:
+        box_clip = np.zeros((rh, rw), dtype=np.uint8)
+        box_clip[by1:by2, bx1:bx2] = 255
+        local_mask = cv2.bitwise_and(local_mask, box_clip)
 
     contours, _ = cv2.findContours(local_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     box_area = float(bw * bh)
@@ -1696,10 +1741,14 @@ def analyze_fruit_image(
         cnn_model = model["cnn"]
         yolo_model = model.get("yolo")
         yolo_is_custom = model.get("yolo_is_custom", False)
+        yolo_name = model.get("yolo_name", "")
+        yolo_status = model.get("yolo_status", "ok" if yolo_model is not None else "disabled")
     else:
         cnn_model = model
         yolo_model = None
         yolo_is_custom = False
+        yolo_name = ""
+        yolo_status = "disabled"
 
     class_names = preprocess if isinstance(preprocess, (list, tuple)) else DEFAULT_CLASS_NAMES
     manual_key = _normalize_fruit_key(fruit_type) if fruit_type != "Tự động nhận diện" else None
@@ -1718,10 +1767,12 @@ def analyze_fruit_image(
     used_yolo = False
 
     if yolo_model is not None:
+        yolo_conf_thr = 0.28 if yolo_is_custom else 0.25
         yolo_boxes, strong_non_fruit = _detect_candidates_yolo(
             anh_xu_ly,
             yolo_model,
             yolo_is_custom=yolo_is_custom,
+            conf=yolo_conf_thr,
             multi_fruit=multi_fruit,
         )
         if yolo_boxes:
@@ -1825,6 +1876,7 @@ def analyze_fruit_image(
             and fruit_key is not None
             and yolo_fruit != fruit_key
             and ai["confidence"] < 90
+            and (yolo_is_custom or (cand["yolo_conf"] is not None and cand["yolo_conf"] >= 55.0))
         )
 
         # Phân tích OpenCV cục bộ theo đúng loại quả của từng đối tượng
@@ -2058,6 +2110,24 @@ def analyze_fruit_image(
     if any(f["yolo_cnn_conflict"] for f in valid_fruits):
         advice += " (Lưu ý: Có độ lệch nhận diện giữa YOLO và CNN, nên kiểm tra trực quan thêm.)"
 
+    if used_yolo:
+        detector_label = (
+            f"YOLOv8 Custom ({yolo_name})"
+            if yolo_is_custom
+            else f"YOLOv8 COCO ({yolo_name or 'yolov8n.pt'}) + GrabCut cục bộ"
+        )
+    else:
+        if yolo_status == "missing_ultralytics":
+            detector_label = "GrabCut (chưa cài ultralytics)"
+        elif yolo_status not in ("ok", "disabled"):
+            detector_label = f"GrabCut (lỗi nạp YOLO: {yolo_status})"
+        elif yolo_model is not None:
+            detector_label = "GrabCut (YOLO không bắt được khung quả)"
+        else:
+            detector_label = "GrabCut toàn khung"
+
+    advice += f" [Bộ dò: {detector_label}]"
+
     return {
         "raw_label": worst["raw_label"],
         "top3": worst["top3"],
@@ -2082,6 +2152,9 @@ def analyze_fruit_image(
         "preservation": preservation,
         "advice": advice,
         "culinary": culinary,
+        "detector": detector_label,
+        "used_yolo": used_yolo,
+        "yolo_status": yolo_status,
         "visual_analysis": Image.fromarray(visual_analysis),
     }
 
