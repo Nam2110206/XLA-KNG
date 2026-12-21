@@ -5,7 +5,9 @@ from datetime import datetime
 import hashlib
 import io
 import base64
+import html
 from openpyxl.drawing.image import Image as XLImage
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
 from model_utils import load_freshness_model, analyze_fruit_image
 
@@ -418,6 +420,121 @@ div[data-testid="stVerticalBlock"]:has(> div > .main-pink-board) {
     font-size: 56px;
     line-height: 1;
 }
+
+.lot-overview-box {
+    background: linear-gradient(135deg, #FFF5F6 0%, #FFEBEF 100%);
+    border: 1.5px solid #D97E8A;
+    border-radius: 18px;
+    padding: 15px 18px;
+    box-shadow: 0 8px 20px rgba(130, 40, 45, 0.08);
+    margin-bottom: 12px;
+}
+
+.fruit-card-top {
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
+.fruit-crop-wrap {
+    position: relative;
+    width: 112px;
+    height: 112px;
+    border-radius: 14px;
+    overflow: hidden;
+    background: #1B1213;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.fruit-crop-wrap img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+}
+
+.fruit-crop-badge {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    background: rgba(20, 14, 15, 0.86);
+    color: #FFFFFF;
+    font-size: 11px;
+    font-weight: 800;
+    padding: 2px 7px;
+    border-radius: 999px;
+    letter-spacing: 0.3px;
+}
+
+.fruit-id-tag {
+    display: inline-block;
+    background: #A31D18;
+    color: #FFFFFF;
+    font-size: 12px;
+    font-weight: 800;
+    padding: 2px 9px;
+    border-radius: 999px;
+    margin-right: 6px;
+    vertical-align: middle;
+}
+
+.detector-pill {
+    display: inline-block;
+    background: #FFFFFF;
+    color: #6B3B3E;
+    border: 1px solid #E8B8BE;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 10px;
+    margin-top: 4px;
+    word-break: break-word;
+}
+
+.yolo-ok-pill {
+    display: inline-block;
+    background: #ECFDF5;
+    color: #065F46;
+    border: 1px solid #A7F3D0;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 1px 8px;
+    margin-left: 6px;
+}
+
+.yolo-warn-pill {
+    display: inline-block;
+    background: #FEF3C7;
+    color: #92400E;
+    border: 1px solid #FCD34D;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 1px 8px;
+    margin-left: 6px;
+}
+
+.history-fruit-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 7px;
+}
+
+.history-fruit-pill {
+    display: inline-block;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(0, 0, 0, 0.06);
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -518,51 +635,304 @@ FRUIT_GUIDES = [
 ]
 
 # =========================================================
-# HÀM HỖ TRỢ & KẾT NỐI MODEL_UTILS (EFFICIENTNETV2B0 + OPENCV GRABCUT)
+# HÀM HỖ TRỢ & KẾT NỐI MODEL_UTILS (YOLOV8 + EFFICIENTNETV2B0 + OPENCV)
 # =========================================================
-def image_to_base64(img: Image.Image) -> str:
-    thumb = img.copy()
-    thumb.thumbnail((110, 110))
+def _esc(val) -> str:
+    """Escape văn bản động trước khi nhúng vào HTML (tránh vỡ thẻ khi chuỗi lỗi có <, >)."""
+    return html.escape(str("" if val is None else val), quote=True)
+
+
+def _status_meta(status: str):
+    """Trả về (badge_cls, badge_icon, border_hex, pill_bg, pill_fg) theo trạng thái."""
+    if status == "Tươi":
+        return "status-badge-fresh", "✅", "#22C55E", "#DCFCE7", "#166534"
+    if status == "Cần kiểm tra":
+        return "status-badge-warn", "⚠️", "#F59E0B", "#FEF3C7", "#92400E"
+    if status == "Kém tươi":
+        return "status-badge-bad", "🚨", "#EF4444", "#FEE2E2", "#991B1B"
+    return "status-badge-bad", "🚫", "#DC2626", "#FEE2E2", "#991B1B"
+
+
+def image_to_jpeg_bytes(img: Image.Image, max_size=(110, 110), quality=82) -> bytes:
+    thumb = img.convert("RGB").copy()
+    thumb.thumbnail(max_size)
     buf = io.BytesIO()
-    thumb.save(buf, format="JPEG", quality=80)
-    return base64.b64encode(buf.getvalue()).decode()
+    thumb.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def image_to_base64(img: Image.Image, max_size=(110, 110), quality=80) -> str:
+    return base64.b64encode(image_to_jpeg_bytes(img, max_size=max_size, quality=quality)).decode()
+
+
+def crop_fruit_thumbnail(vis_img, bbox_xyxy, pad=6, max_size=(220, 220), quality=86):
+    """
+    Cắt ảnh riêng cho từng quả từ bản đồ `visual_analysis` theo `bbox_xyxy`
+    (cùng hệ tọa độ xử lý với model_utils.py).
+    Trả về (crop_pil, jpeg_bytes, b64_str).
+    """
+    if vis_img is None or not bbox_xyxy or len(bbox_xyxy) != 4:
+        return None, None, ""
+    try:
+        vw, vh = vis_img.size
+        x1, y1, x2, y2 = [int(round(v)) for v in bbox_xyxy]
+        x1 = max(0, min(vw - 1, x1 - pad))
+        y1 = max(0, min(vh - 1, y1 - pad))
+        x2 = max(x1 + 1, min(vw, x2 + pad))
+        y2 = max(y1 + 1, min(vh, y2 + pad))
+        if x2 <= x1 or y2 <= y1:
+            return None, None, ""
+        crop_pil = vis_img.convert("RGB").crop((x1, y1, x2, y2))
+        jpeg_bytes = image_to_jpeg_bytes(crop_pil, max_size=max_size, quality=quality)
+        b64_str = base64.b64encode(jpeg_bytes).decode()
+        return crop_pil, jpeg_bytes, b64_str
+    except Exception:
+        return None, None, ""
+
+
+def format_per_fruit_summary(per_fruit) -> str:
+    """Chuyển danh sách dict `per_fruit` thành chuỗi dễ đọc khi xuất CSV."""
+    if not isinstance(per_fruit, list) or not per_fruit:
+        return ""
+    parts = []
+    for pf in per_fruit:
+        if not isinstance(pf, dict):
+            continue
+        fid = pf.get("fruit_id", "?")
+        name = pf.get("fruit_name", "Không xác định")
+        status = pf.get("status", "-")
+        f_idx = pf.get("freshness_index", 0)
+        conf = pf.get("confidence", 0)
+        surf = pf.get("surface_score", 0)
+        br = pf.get("brown_ratio", 0.0)
+        dk = pf.get("dark_ratio", 0.0)
+        ml = pf.get("mold_ratio", 0.0)
+        yolo_txt = ""
+        if pf.get("yolo_label"):
+            yolo_txt = f", YOLO {pf['yolo_label']} {pf.get('yolo_conf', 0)}%"
+            if pf.get("yolo_cnn_conflict"):
+                yolo_txt += " (lệch)"
+        parts.append(
+            f"Q{fid}: {name} | {status} "
+            f"(Tươi {f_idx}/100, AI {conf}%, Bề mặt {surf}/100, "
+            f"Nâu {br}%, Tối {dk}%, Mốc {ml}%{yolo_txt})"
+        )
+    return " ; ".join(parts)
+
+
+def format_lot_summary(lot_summary) -> str:
+    """Chuyển dict `lot_summary` thành chuỗi gọn khi xuất CSV."""
+    if not isinstance(lot_summary, dict) or not lot_summary:
+        return ""
+    return (
+        f"{lot_summary.get('total', 0)} quả "
+        f"({lot_summary.get('fresh', 0)} Tươi, "
+        f"{lot_summary.get('warn', 0)} Cần kiểm tra, "
+        f"{lot_summary.get('bad', 0)} Kém tươi, "
+        f"TB {lot_summary.get('avg_freshness', 0)}/100)"
+    )
+
+
+def _build_fruit_card_html(pf: dict, res: dict, crop_b64: str, show_culinary: bool = True) -> str:
+    """Sinh HTML cho 1 thẻ chi tiết quả (Q1, Q2, ...), dùng chung cho cả ảnh đơn lẫn ảnh nhiều quả."""
+    fid = pf.get("fruit_id", 1)
+    name = pf.get("fruit_name") or res.get("fruit", "Không xác định")
+    status = pf.get("status") or res.get("status", "Cần kiểm tra")
+    f_idx = pf.get("freshness_index", res.get("freshness_index", 0))
+    conf = pf.get("confidence", res.get("confidence", 0))
+    surf_score = pf.get("surface_score", res.get("surface_score", 0))
+    color_txt = pf.get("color") or res.get("color", "Không có dữ liệu")
+    surface_txt = pf.get("surface") or res.get("surface", f"{surf_score}/100 điểm")
+    brown_r = pf.get("brown_ratio", res.get("brown_ratio", 0.0))
+    dark_r = pf.get("dark_ratio", res.get("dark_ratio", 0.0))
+    mold_r = pf.get("mold_ratio", res.get("mold_ratio", 0.0))
+    n_def = pf.get("num_defects", res.get("num_defects", 0))
+    preservation = pf.get("preservation") or res.get("preservation", "Không áp dụng")
+    advice = pf.get("advice") or res.get("advice", "")
+    culinary = pf.get("culinary") or res.get("culinary", "")
+
+    badge_cls, badge_icon, border_hex, _, _ = _status_meta(status)
+
+    if crop_b64:
+        crop_html = (
+            f'<div class="fruit-crop-wrap" style="border:2px solid {border_hex};">'
+            f'<img src="data:image/jpeg;base64,{crop_b64}" alt="Q{_esc(fid)}" />'
+            f'<span class="fruit-crop-badge">Q{_esc(fid)}</span>'
+            f'</div>'
+        )
+    else:
+        crop_html = (
+            f'<div class="fruit-crop-wrap" style="border:2px solid {border_hex}; color:#FFF; font-weight:800; font-size:20px;">'
+            f'Q{_esc(fid)}'
+            f'</div>'
+        )
+
+    yolo_row = ""
+    if pf.get("yolo_label"):
+        y_label = _esc(pf.get("yolo_label"))
+        y_conf = _esc(pf.get("yolo_conf", 0))
+        if pf.get("yolo_cnn_conflict"):
+            y_pill = '<span class="yolo-warn-pill">⚠️ Lệch nhãn với CNN</span>'
+        else:
+            y_pill = '<span class="yolo-ok-pill">✅ Đã đối chiếu</span>'
+        yolo_row = (
+            f'<div class="detail-row">'
+            f'<span>🎯 <b>Đối chiếu YOLO:</b></span>'
+            f'<span><code>{y_label}</code> ({y_conf}%){y_pill}</span>'
+            f'</div>'
+        )
+
+    culinary_block = ""
+    if show_culinary and culinary:
+        culinary_block = (
+            f'<div class="note-box-culinary">'
+            f'🍽️ <b>Gợi ý chế biến:</b> {_esc(culinary)}'
+            f'</div>'
+        )
+
+    return (
+        f'<div class="res-card-box">'
+        f'<div class="fruit-card-top">'
+        f'{crop_html}'
+        f'<div style="flex:1; min-width:190px;">'
+        f'<div class="res-header-row" style="margin-bottom:8px;">'
+        f'<span style="font-size:16.5px; font-weight:800; color:#3B1D1E;">'
+        f'<span class="fruit-id-tag">Q{_esc(fid)}</span>{_esc(name)}'
+        f'</span>'
+        f'<span class="{badge_cls}">{badge_icon} {_esc(status)}</span>'
+        f'</div>'
+        f'<div class="kpi-grid" style="margin:6px 0 0 0;">'
+        f'<div class="kpi-mini"><div class="kpi-mini-label">Chỉ số tươi</div><div class="kpi-mini-val">{_esc(f_idx)}/100</div></div>'
+        f'<div class="kpi-mini"><div class="kpi-mini-label">Độ tin cậy AI</div><div class="kpi-mini-val">{_esc(conf)}%</div></div>'
+        f'<div class="kpi-mini"><div class="kpi-mini-label">Điểm bề mặt</div><div class="kpi-mini-val">{_esc(surf_score)}/100</div></div>'
+        f'</div>'
+        f'</div>'
+        f'</div>'
+        f'<div class="detail-row"><span>🎨 <b>Đánh giá màu sắc:</b></span><span>{_esc(color_txt)}</span></div>'
+        f'<div class="detail-row"><span>✨ <b>Tình trạng bề mặt:</b></span><span>{_esc(surface_txt)}</span></div>'
+        f'<div class="detail-row"><span>🟤 <b>Đốm nâu / Vùng tối / Mốc:</b></span><span><b>{_esc(brown_r)}%</b> · <b>{_esc(dark_r)}%</b> · <b>{_esc(mold_r)}%</b> ({_esc(n_def)} vết)</span></div>'
+        f'{yolo_row}'
+        f'<div class="detail-row"><span>❄️ <b>Thời gian bảo quản:</b></span><span style="color:#A31D18; font-weight:700;">{_esc(preservation)}</span></div>'
+        f'<div class="note-box-preserve">💡 <b>Khuyến nghị bảo quản:</b> {_esc(advice)}</div>'
+        f'{culinary_block}'
+        f'</div>'
+    )
 
 
 def convert_batch_to_excel(df_results: pd.DataFrame, thumbnails: list = None) -> bytes:
-    """Chuyển DataFrame kết quả sang Excel (.xlsx) và nhúng trực tiếp ảnh vào cột C."""
+    """Chuyển DataFrame kết quả (1 dòng = 1 quả) sang Excel (.xlsx) và nhúng trực tiếp ảnh vào cột C."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_results.to_excel(writer, index=False, sheet_name="Ket_qua_chi_tiet")
 
+        valid_statuses = {"Tươi", "Cần kiểm tra", "Kém tươi"}
+        if "Trạng thái" in df_results.columns:
+            valid_mask = df_results["Trạng thái"].isin(valid_statuses)
+            n_fresh = int((df_results["Trạng thái"] == "Tươi").sum())
+            n_warn = int((df_results["Trạng thái"] == "Cần kiểm tra").sum())
+            n_bad = int((df_results["Trạng thái"] == "Kém tươi").sum())
+            n_other = int((~valid_mask).sum())
+        else:
+            valid_mask = pd.Series([False] * len(df_results))
+            n_fresh = n_warn = n_bad = n_other = 0
+
+        if "STT" in df_results.columns:
+            total_images = int(df_results["STT"].nunique())
+        elif "Tên file ảnh" in df_results.columns:
+            total_images = int(df_results["Tên file ảnh"].nunique())
+        else:
+            total_images = len(df_results)
+
+        if "Mã quả" in df_results.columns:
+            total_fruits = int(df_results["Mã quả"].astype(str).str.startswith("Q").sum())
+        else:
+            total_fruits = int(valid_mask.sum())
+
+        if valid_mask.any() and "Chỉ số tươi (/100)" in df_results.columns:
+            valid_scores = pd.to_numeric(
+                df_results.loc[valid_mask, "Chỉ số tươi (/100)"], errors="coerce"
+            ).dropna()
+            avg_score_str = f"{round(float(valid_scores.mean()), 1)}/100" if len(valid_scores) > 0 else "0/100"
+        else:
+            avg_score_str = "0/100"
+
         summary_data = {
             "Chỉ tiêu": [
                 "Tổng số ảnh đã kiểm tra",
-                "Số mẫu Tươi",
-                "Số mẫu Cần kiểm tra",
-                "Số mẫu Kém tươi",
-                "Chỉ số tươi trung bình",
+                "Tổng số quả phát hiện",
+                "Số quả Tươi",
+                "Số quả Cần kiểm tra",
+                "Số quả Kém tươi",
+                "Ảnh không phát hiện / Lỗi",
+                "Chỉ số tươi trung bình (các quả hợp lệ)",
                 "Thời gian xuất báo cáo",
             ],
             "Giá trị": [
-                len(df_results),
-                int((df_results["Trạng thái"] == "Tươi").sum()),
-                int((df_results["Trạng thái"] == "Cần kiểm tra").sum()),
-                int((df_results["Trạng thái"] == "Kém tươi").sum()),
-                f"{round(df_results['Chỉ số tươi (/100)'].mean(), 1)}/100" if len(df_results) > 0 else "0/100",
+                total_images,
+                total_fruits,
+                n_fresh,
+                n_warn,
+                n_bad,
+                n_other,
+                avg_score_str,
                 datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
             ],
         }
         pd.DataFrame(summary_data).to_excel(writer, index=False, sheet_name="Tong_hop")
 
+        header_fill = PatternFill(start_color="A31D18", end_color="A31D18", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True, size=11)
+        zebra_fill = PatternFill(start_color="FFF6F7", end_color="FFF6F7", fill_type="solid")
+        thin_side = Side(style="thin", color="E5C3C8")
+        cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+        status_fills = {
+            "Tươi": (PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid"), Font(color="166534", bold=True)),
+            "Cần kiểm tra": (PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid"), Font(color="92400E", bold=True)),
+            "Kém tươi": (PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid"), Font(color="991B1B", bold=True)),
+            "Không nhận dc ảnh": (PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid"), Font(color="991B1B", bold=True)),
+            "Lỗi": (PatternFill(start_color="F3F4F6", end_color="F3F4F6", fill_type="solid"), Font(color="374151", bold=True)),
+        }
+
         for sheet_name in writer.sheets:
-            worksheet = writer.sheets[sheet_name]
-            for col in worksheet.columns:
-                max_len = 0
+            ws = writer.sheets[sheet_name]
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+            ws.row_dimensions[1].height = 28
+
+            for cell in ws[1]:
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                cell.border = cell_border
+
+            status_col_idx = None
+            for col in ws.columns:
                 col_letter = col[0].column_letter
-                for cell in col:
-                    val_str = str(cell.value or "")
+                hdr_val = str(col[0].value or "")
+                if hdr_val == "Trạng thái":
+                    status_col_idx = col[0].col_idx
+                max_len = len(hdr_val)
+                for row_cell in col[1:]:
+                    val_str = str(row_cell.value or "")
                     max_len = max(max_len, len(val_str))
-                worksheet.column_dimensions[col_letter].width = min(max_len + 4, 48)
+                    row_cell.border = cell_border
+                    is_long = hdr_val in ("Khuyến nghị", "Gợi ý chế biến", "Thời gian bảo quản")
+                    row_cell.alignment = Alignment(
+                        horizontal="left" if is_long or hdr_val in ("Tên file ảnh", "Loại quả nhận diện", "Đối chiếu YOLO", "Chỉ tiêu") else "center",
+                        vertical="center",
+                        wrap_text=is_long,
+                    )
+                    if row_cell.row % 2 == 1:
+                        row_cell.fill = zebra_fill
+                ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 44)
+
+            if status_col_idx is not None:
+                for r_idx in range(2, ws.max_row + 1):
+                    c = ws.cell(row=r_idx, column=status_col_idx)
+                    style_pair = status_fills.get(str(c.value or ""))
+                    if style_pair:
+                        c.fill, c.font = style_pair
 
         ws_detail = writer.sheets["Ket_qua_chi_tiet"]
         ws_detail.column_dimensions["C"].width = 16
@@ -571,10 +941,16 @@ def convert_batch_to_excel(df_results: pd.DataFrame, thumbnails: list = None) ->
             for idx, img_bytes in enumerate(thumbnails, start=2):
                 if img_bytes:
                     ws_detail.row_dimensions[idx].height = 68
-                    xl_img = XLImage(io.BytesIO(img_bytes))
-                    xl_img.width = 80
-                    xl_img.height = 80
-                    ws_detail.add_image(xl_img, f"C{idx}")
+                    try:
+                        pil_sz = Image.open(io.BytesIO(img_bytes))
+                        pw, ph = pil_sz.size
+                        scale = min(78.0 / max(1, pw), 78.0 / max(1, ph))
+                        xl_img = XLImage(io.BytesIO(img_bytes))
+                        xl_img.width = max(16, int(round(pw * scale)))
+                        xl_img.height = max(16, int(round(ph * scale)))
+                        ws_detail.add_image(xl_img, f"C{idx}")
+                    except Exception:
+                        pass
 
     return output.getvalue()
 
@@ -702,7 +1078,7 @@ def render_scanner():
                 st.session_state.selected_fruit = chosen_fruit
                 st.info(
                     "💡 Chọn cùng lúc nhiều ảnh (JPG, PNG, WEBP). "
-                    "Hệ thống sẽ phân tích toàn bộ lô bằng Hybrid AI (EfficientNetV2B0 + OpenCV) và xuất báo cáo Excel kèm hình ảnh."
+                    "Hệ thống tách riêng từng quả (YOLO/GrabCut + EfficientNetV2B0 + OpenCV), hiển thị mỗi dòng 1 quả kèm ảnh cắt riêng và xuất báo cáo Excel."
                 )
 
             with c_up:
@@ -737,42 +1113,78 @@ def render_scanner():
                                 strict=st.session_state.settings["strict_mode"]
                             )
 
-                            thumb_pil = img.copy()
-                            thumb_pil.thumbnail((90, 90))
-                            buf_thumb = io.BytesIO()
-                            thumb_pil.save(buf_thumb, format="JPEG", quality=85)
-                            thumb_bytes = buf_thumb.getvalue()
-                            thumb_b64 = base64.b64encode(thumb_bytes).decode()
+                            full_thumb_bytes = image_to_jpeg_bytes(img, max_size=(96, 96), quality=85)
+                            full_thumb_b64 = base64.b64encode(full_thumb_bytes).decode()
+                            per_fruit = res.get("per_fruit") or []
+                            vis_img = res.get("visual_analysis")
 
-                            batch_rows.append({
-                                "STT": idx,
-                                "Tên file ảnh": f.name,
-                                "Ảnh mẫu": "",
-                                "Loại quả nhận diện": res["fruit"],
-                                "Số quả trong ảnh": res.get("fruit_count", 1),
-                                "Trạng thái": res["status"],
-                                "Chỉ số tươi (/100)": res.get("freshness_index", res["confidence"]),
-                                "Độ tin cậy AI (%)": res["confidence"],
-                                "Điểm bề mặt (/100)": res.get("surface_score", 80),
-                                "Tỷ lệ đốm nâu (%)": res.get("brown_ratio", 0.0),
-                                "Tỷ lệ vùng tối (%)": res.get("dark_ratio", 0.0),
-                                "Tỷ lệ nấm mốc (%)": res.get("mold_ratio", 0.0),
-                                "Số vết hỏng": res.get("num_defects", 0),
-                                "Thời gian bảo quản": res["preservation"],
-                                "Khuyến nghị": res["advice"],
-                                "Gợi ý chế biến": res["culinary"],
-                                "_img_bytes": thumb_bytes,
-                                "_preview_uri": f"data:image/jpeg;base64,{thumb_b64}",
-                            })
+                            if per_fruit:
+                                for pf in per_fruit:
+                                    _, c_bytes, c_b64 = crop_fruit_thumbnail(
+                                        vis_img, pf.get("bbox_xyxy"), pad=6, max_size=(120, 120), quality=86
+                                    )
+                                    row_bytes = c_bytes or full_thumb_bytes
+                                    row_b64 = c_b64 or full_thumb_b64
+                                    yolo_txt = "-"
+                                    if pf.get("yolo_label"):
+                                        yolo_txt = f"{pf['yolo_label']} ({pf.get('yolo_conf', 0)}%)"
+                                        if pf.get("yolo_cnn_conflict"):
+                                            yolo_txt += " - Lệch nhãn"
+
+                                    batch_rows.append({
+                                        "STT": idx,
+                                        "Tên file ảnh": f.name,
+                                        "Ảnh mẫu": "",
+                                        "Mã quả": f"Q{pf.get('fruit_id', 1)}",
+                                        "Loại quả nhận diện": pf.get("fruit_name", res["fruit"]),
+                                        "Số quả trong ảnh": res.get("fruit_count", len(per_fruit)),
+                                        "Trạng thái": pf.get("status", res["status"]),
+                                        "Chỉ số tươi (/100)": pf.get("freshness_index", res.get("freshness_index", 0)),
+                                        "Độ tin cậy AI (%)": pf.get("confidence", res["confidence"]),
+                                        "Điểm bề mặt (/100)": pf.get("surface_score", res.get("surface_score", 0)),
+                                        "Tỷ lệ đốm nâu (%)": pf.get("brown_ratio", 0.0),
+                                        "Tỷ lệ vùng tối (%)": pf.get("dark_ratio", 0.0),
+                                        "Tỷ lệ nấm mốc (%)": pf.get("mold_ratio", 0.0),
+                                        "Số vết hỏng": pf.get("num_defects", 0),
+                                        "Đối chiếu YOLO": yolo_txt,
+                                        "Thời gian bảo quản": pf.get("preservation", res["preservation"]),
+                                        "Khuyến nghị": pf.get("advice", res["advice"]),
+                                        "Gợi ý chế biến": pf.get("culinary", res["culinary"]),
+                                        "_img_bytes": row_bytes,
+                                        "_preview_uri": f"data:image/jpeg;base64,{row_b64}",
+                                    })
+                            else:
+                                batch_rows.append({
+                                    "STT": idx,
+                                    "Tên file ảnh": f.name,
+                                    "Ảnh mẫu": "",
+                                    "Mã quả": "-",
+                                    "Loại quả nhận diện": res["fruit"],
+                                    "Số quả trong ảnh": 0,
+                                    "Trạng thái": res["status"],
+                                    "Chỉ số tươi (/100)": res.get("freshness_index", 0),
+                                    "Độ tin cậy AI (%)": res["confidence"],
+                                    "Điểm bề mặt (/100)": res.get("surface_score", 0),
+                                    "Tỷ lệ đốm nâu (%)": res.get("brown_ratio", 0.0),
+                                    "Tỷ lệ vùng tối (%)": res.get("dark_ratio", 0.0),
+                                    "Tỷ lệ nấm mốc (%)": res.get("mold_ratio", 0.0),
+                                    "Số vết hỏng": res.get("num_defects", 0),
+                                    "Đối chiếu YOLO": "-",
+                                    "Thời gian bảo quản": res["preservation"],
+                                    "Khuyến nghị": res["advice"],
+                                    "Gợi ý chế biến": res["culinary"],
+                                    "_img_bytes": full_thumb_bytes,
+                                    "_preview_uri": f"data:image/jpeg;base64,{full_thumb_b64}",
+                                })
 
                             if st.session_state.settings["auto_save"]:
                                 history_item = {
                                     k: v for k, v in res.items()
-                                    if k not in ("visual_analysis", "per_fruit", "top3")
+                                    if k not in ("visual_analysis", "top3")
                                 }
                                 st.session_state.history.insert(0, {
                                     "time": datetime.now().strftime("%H:%M · %d/%m/%Y"),
-                                    "thumb": thumb_b64,
+                                    "thumb": full_thumb_b64,
                                     **history_item
                                 })
                         except Exception as e:
@@ -780,6 +1192,7 @@ def render_scanner():
                                 "STT": idx,
                                 "Tên file ảnh": f.name,
                                 "Ảnh mẫu": "",
+                                "Mã quả": "-",
                                 "Loại quả nhận diện": "Lỗi đọc ảnh",
                                 "Số quả trong ảnh": 0,
                                 "Trạng thái": "Lỗi",
@@ -790,6 +1203,7 @@ def render_scanner():
                                 "Tỷ lệ vùng tối (%)": 0.0,
                                 "Tỷ lệ nấm mốc (%)": 0.0,
                                 "Số vết hỏng": 0,
+                                "Đối chiếu YOLO": "-",
                                 "Thời gian bảo quản": "-",
                                 "Khuyến nghị": f"Không thể xử lý file: {e}",
                                 "Gợi ý chế biến": "-",
@@ -810,11 +1224,18 @@ def render_scanner():
                 if "_preview_uri" in df_for_web.columns:
                     df_for_web.insert(2, "Ảnh mẫu", df_for_web.pop("_preview_uri"))
 
-                k1, k2, k3, k4 = st.columns(4)
-                k1.metric("Tổng ảnh", len(df_for_web))
-                k2.metric("✅ Tươi", int((df_for_web["Trạng thái"] == "Tươi").sum()))
-                k3.metric("⚠️ Cần kiểm tra", int((df_for_web["Trạng thái"] == "Cần kiểm tra").sum()))
-                k4.metric("🚨 Kém tươi", int((df_for_web["Trạng thái"] == "Kém tươi").sum()))
+                n_imgs = int(raw_df["STT"].nunique()) if "STT" in raw_df.columns else len(df_for_web)
+                n_fruits = (
+                    int(raw_df["Mã quả"].astype(str).str.startswith("Q").sum())
+                    if "Mã quả" in raw_df.columns
+                    else len(df_for_web)
+                )
+                k1, k2, k3, k4, k5 = st.columns(5)
+                k1.metric("Tổng ảnh", n_imgs)
+                k2.metric("Tổng quả", n_fruits)
+                k3.metric("✅ Tươi", int((df_for_web["Trạng thái"] == "Tươi").sum()))
+                k4.metric("⚠️ Cần kiểm tra", int((df_for_web["Trạng thái"] == "Cần kiểm tra").sum()))
+                k5.metric("🚨 Kém tươi", int((df_for_web["Trạng thái"] == "Kém tươi").sum()))
 
                 st.dataframe(
                     df_for_web,
@@ -853,7 +1274,7 @@ def render_scanner():
             return
 
         # =========================================================
-        # CHẾ ĐỘ 2: ĐƠN ẢNH / CAMERA (GỌI OPENCV GRABCUT + EFFICIENTNETV2B0)
+        # CHẾ ĐỘ 2: ĐƠN ẢNH / CAMERA (HIỂN THỊ CHI TIẾT TỪNG QUẢ Q1, Q2...)
         # =========================================================
         col_left, col_right = st.columns([1, 1.15], gap="large")
 
@@ -902,7 +1323,7 @@ def render_scanner():
                 if scan_key != st.session_state.last_scan_key:
                     try:
                         image = Image.open(uploaded_file).convert("RGB")
-                        with st.spinner("Đang phân đoạn GrabCut & đánh giá độ tươi bằng Hybrid AI..."):
+                        with st.spinner("Đang định vị từng quả (YOLO/GrabCut) & đánh giá độ tươi bằng Hybrid AI..."):
                             res = run_analysis(
                                 image,
                                 fruit_type=st.session_state.selected_fruit,
@@ -918,7 +1339,7 @@ def render_scanner():
                         if is_new_image and st.session_state.settings["auto_save"]:
                             history_item = {
                                 k: v for k, v in res.items()
-                                if k not in ("visual_analysis", "per_fruit", "top3")
+                                if k not in ("visual_analysis", "top3")
                             }
                             entry = {
                                 "time": datetime.now().strftime("%H:%M · %d/%m/%Y"),
@@ -943,56 +1364,103 @@ def render_scanner():
         with col_right:
             res = st.session_state.result
             if res is not None:
-                if res["status"] == "Tươi":
-                    badge_cls = "status-badge-fresh"
-                    badge_icon = "✅"
-                elif res["status"] == "Cần kiểm tra":
-                    badge_cls = "status-badge-warn"
-                    badge_icon = "⚠️"
-                else:
-                    badge_cls = "status-badge-bad"
-                    badge_icon = "🚨"
+                per_fruit = res.get("per_fruit") or []
+                vis_img = res.get("visual_analysis")
+                det_label = res.get("detector") or "GrabCut"
+                show_culinary = st.session_state.settings.get("show_culinary", True)
+                badge_cls, badge_icon, _, _, _ = _status_meta(res["status"])
 
-                culinary_block = ""
-                if st.session_state.settings.get("show_culinary", True):
-                    culinary_block = (
-                        f'<div class="note-box-culinary">'
-                        f'🍽️ <b>Gợi ý chế biến:</b> {res["culinary"]}'
+                if res["status"] == "Không nhận dc ảnh" or not per_fruit:
+                    det_line = (
+                        f'<div class="detector-pill">🛰️ Bộ dò: {_esc(det_label)}</div>'
+                        if res.get("detector")
+                        else ""
+                    )
+                    warn_html = (
+                        f'<div class="res-card-box">'
+                        f'<div class="res-header-row">'
+                        f'<span style="font-size:17px; font-weight:800; color:#3B1D1E;">🔍 Báo cáo phân tích Hybrid AI</span>'
+                        f'<span class="{badge_cls}">{badge_icon} {_esc(res["status"])}</span>'
+                        f'</div>'
+                        f'<div class="detail-row"><span>🍓 <b>Loại quả nhận diện:</b></span><span><b>{_esc(res.get("fruit", "Không xác định"))}</b></span></div>'
+                        f'<div class="note-box-preserve">💡 <b>Thông báo:</b> {_esc(res.get("advice", ""))}</div>'
+                        f'{det_line}'
                         f'</div>'
                     )
+                    st.markdown(warn_html, unsafe_allow_html=True)
 
-                card_html = (
-                    f'<div class="res-card-box">'
-                    f'<div class="res-header-row">'
-                    f'<span style="font-size:17px; font-weight:800; color:#3B1D1E;">🔍 Báo cáo phân tích Hybrid AI</span>'
-                    f'<span class="{badge_cls}">{badge_icon} {res["status"]}</span>'
-                    f'</div>'
-                    f'<div class="kpi-grid">'
-                    f'<div class="kpi-mini"><div class="kpi-mini-label">Chỉ số tươi tổng hợp</div><div class="kpi-mini-val">{res.get("freshness_index", res["confidence"])}/100</div></div>'
-                    f'<div class="kpi-mini"><div class="kpi-mini-label">Độ tin cậy AI</div><div class="kpi-mini-val">{res["confidence"]}%</div></div>'
-                    f'<div class="kpi-mini"><div class="kpi-mini-label">Điểm bề mặt vỏ</div><div class="kpi-mini-val">{res.get("surface_score", 80)}/100</div></div>'
-                    f'</div>'
-                    f'<div class="detail-row"><span>🍓 <b>Loại quả nhận diện:</b></span><span><b>{res["fruit"]}</b> ({res.get("fruit_count", 1)} quả)</span></div>'
-                    f'<div class="detail-row"><span>🎨 <b>Đánh giá màu sắc:</b></span><span>{res["color"]}</span></div>'
-                    f'<div class="detail-row"><span>✨ <b>Tình trạng bề mặt:</b></span><span>{res["surface"]}</span></div>'
-                    f'<div class="detail-row"><span>🟤 <b>Đốm nâu / Vùng tối / Mốc:</b></span><span><b>{res.get("brown_ratio", 0)}%</b> · <b>{res["dark_ratio"]}%</b> · <b>{res.get("mold_ratio", 0)}%</b> ({res.get("num_defects", 0)} vết)</span></div>'
-                    f'<div class="detail-row"><span>❄️ <b>Thời gian bảo quản:</b></span><span style="color:#A31D18; font-weight:700;">{res["preservation"]}</span></div>'
-                    f'<div class="note-box-preserve">💡 <b>Khuyến nghị bảo quản:</b> {res["advice"]}</div>'
-                    f'{culinary_block}'
-                    f'</div>'
-                )
-                st.markdown(card_html, unsafe_allow_html=True)
+                    if res.get("top3"):
+                        with st.expander("📊 Xem Top 3 xác suất dự đoán của EfficientNetV2B0", expanded=False):
+                            for label_name, prob_pct in res["top3"]:
+                                st.progress(min(max(int(round(prob_pct)), 0), 100), text=f"{label_name}: {prob_pct}%")
+                else:
+                    if len(per_fruit) == 1:
+                        header_html = (
+                            f'<div class="lot-overview-box" style="padding:11px 16px;">'
+                            f'<div class="res-header-row" style="margin-bottom:0;">'
+                            f'<span style="font-size:16px; font-weight:800; color:#3B1D1E;">🔍 Báo cáo chi tiết theo từng quả (1 quả)</span>'
+                            f'<span class="{badge_cls}">{badge_icon} {_esc(res["status"])}</span>'
+                            f'</div>'
+                            f'<div class="detector-pill">🛰️ Bộ dò: {_esc(det_label)}</div>'
+                            f'</div>'
+                        )
+                        st.markdown(header_html, unsafe_allow_html=True)
+                    else:
+                        lot = res.get("lot_summary") or {
+                            "total": len(per_fruit),
+                            "fresh": sum(1 for f in per_fruit if f.get("status") == "Tươi"),
+                            "warn": sum(1 for f in per_fruit if f.get("status") == "Cần kiểm tra"),
+                            "bad": sum(1 for f in per_fruit if f.get("status") == "Kém tươi"),
+                            "avg_freshness": round(
+                                sum(float(f.get("freshness_index", 0)) for f in per_fruit) / len(per_fruit), 1
+                            ),
+                        }
+                        lot_html = (
+                            f'<div class="lot-overview-box">'
+                            f'<div class="res-header-row" style="margin-bottom:8px;">'
+                            f'<span style="font-size:16.5px; font-weight:800; color:#3B1D1E;">📦 Tổng quan lô ({_esc(lot["total"])} quả)</span>'
+                            f'<span class="{badge_cls}">{badge_icon} Cảnh báo: {_esc(res["status"])}</span>'
+                            f'</div>'
+                            f'<div class="kpi-grid" style="margin:6px 0 8px 0;">'
+                            f'<div class="kpi-mini"><div class="kpi-mini-label">Điểm tươi TB lô</div><div class="kpi-mini-val">{_esc(lot["avg_freshness"])}/100</div></div>'
+                            f'<div class="kpi-mini"><div class="kpi-mini-label">Đạt chuẩn Tươi</div><div class="kpi-mini-val" style="color:#166534;">{_esc(lot["fresh"])}/{_esc(lot["total"])}</div></div>'
+                            f'<div class="kpi-mini"><div class="kpi-mini-label">Điểm thấp nhất</div><div class="kpi-mini-val">{_esc(res.get("freshness_index", 0))}/100</div></div>'
+                            f'</div>'
+                            f'<div style="font-size:12.8px; color:#4A2A2C; line-height:1.45;">'
+                            f'<b>Loại quả:</b> {_esc(res.get("fruit", ""))} · '
+                            f'<b style="color:#166534;">{_esc(lot["fresh"])} Tươi</b> · '
+                            f'<b style="color:#92400E;">{_esc(lot["warn"])} Cần kiểm tra</b> · '
+                            f'<b style="color:#991B1B;">{_esc(lot["bad"])} Kém tươi</b>'
+                            f'</div>'
+                            f'<div style="font-size:11.8px; color:#6B3B3E; margin-top:4px;">'
+                            f'Nhãn cảnh báo tổng lấy theo quả kém nhất để đảm bảo an toàn thực phẩm.'
+                            f'</div>'
+                            f'<div class="detector-pill">🛰️ Bộ dò: {_esc(det_label)}</div>'
+                            f'</div>'
+                        )
+                        st.markdown(lot_html, unsafe_allow_html=True)
 
-                if res.get("top3"):
-                    with st.expander("📊 Xem Top 3 xác suất dự đoán của EfficientNetV2B0", expanded=False):
-                        for label_name, prob_pct in res["top3"]:
-                            st.progress(min(int(round(prob_pct)), 100), text=f"{label_name}: {prob_pct}%")
+                    for pf in per_fruit:
+                        _, _, crop_b64 = crop_fruit_thumbnail(
+                            vis_img, pf.get("bbox_xyxy"), pad=6, max_size=(220, 220), quality=86
+                        )
+                        st.markdown(
+                            _build_fruit_card_html(pf, res, crop_b64, show_culinary=show_culinary),
+                            unsafe_allow_html=True,
+                        )
+                        top3_pf = pf.get("top3") or (res.get("top3") if len(per_fruit) == 1 else [])
+                        if top3_pf:
+                            fid = pf.get("fruit_id", 1)
+                            fname = pf.get("fruit_name", "")
+                            with st.expander(f"📊 Top 3 xác suất AI — Q{fid} ({fname})", expanded=False):
+                                for label_name, prob_pct in top3_pf:
+                                    st.progress(min(max(int(round(prob_pct)), 0), 100), text=f"{label_name}: {prob_pct}%")
 
-                if "visual_analysis" in res and res["visual_analysis"] is not None:
-                    with st.expander("🔬 Xem bản đồ phân đoạn GrabCut & vùng thâm (OpenCV)", expanded=True):
+                if vis_img is not None:
+                    with st.expander(f"🔬 Xem bản đồ phân đoạn & vùng thâm — {det_label}", expanded=True):
                         st.image(
-                            res["visual_analysis"],
-                            caption="Viền xanh/cam/đỏ: Ranh giới quả tách nền | Viền vàng & phủ đỏ: Cụm vết thâm/mốc",
+                            vis_img,
+                            caption="Viền xanh/cam/đỏ: Ranh giới từng quả (Q1, Q2...) | Khung chữ nhật (nếu có): YOLO | Viền vàng & phủ đỏ: Vết thâm/mốc",
                             use_container_width=True
                         )
             else:
@@ -1003,9 +1471,9 @@ def render_scanner():
                     'Tải ảnh lên hoặc chụp trực tiếp bằng camera ở khung bên trái để hệ thống đánh giá toàn diện độ tươi của hoa quả.'
                     '</p>'
                     '<div class="detail-row"><span>🤖 <b>Nhánh Deep Learning:</b></span><span>EfficientNetV2B0 (TTA 4 góc)</span></div>'
-                    '<div class="detail-row"><span>✂️ <b>Nhánh Thị giác máy tính:</b></span><span>GrabCut + Khử nền + HSV/LAB + Contour</span></div>'
-                    '<div class="detail-row"><span>🍎 <b>Phạm vi nhận diện:</b></span><span>Táo, Chuối, Nho, Xoài, Cam, Dâu tây</span></div>'
-                    '<div class="note-box-preserve">📸 <b>Mẹo chụp chuẩn:</b> Đặt quả ở giữa khung hình, chừa nhẹ khoảng nền xung quanh để thuật toán GrabCut khoanh viền chính xác nhất.</div>'
+                    '<div class="detail-row"><span>✂️ <b>Nhánh Định vị & Thị giác:</b></span><span>YOLOv8 + GrabCut cục bộ + HSV/LAB + Contour</span></div>'
+                    '<div class="detail-row"><span>🍎 <b>Phạm vi nhận diện:</b></span><span>Táo, Chuối, Nho, Xoài, Cam, Dâu tây (1 hoặc nhiều quả)</span></div>'
+                    '<div class="note-box-preserve">📸 <b>Mẹo chụp chuẩn:</b> Đặt quả tách nhau nhẹ và đủ ánh sáng để hệ thống định vị và trả thẻ đánh giá riêng cho từng quả (Q1, Q2...).</div>'
                     '</div>'
                 )
                 st.markdown(ready_html, unsafe_allow_html=True)
@@ -1035,8 +1503,9 @@ def render_overview():
         goal = st.session_state.user["weekly_goal"] if st.session_state.user else 14
 
         c1, c2, c3, c4 = st.columns(4)
+        total_fruits_scanned = sum(int(item.get("fruit_count", 0)) for item in history)
         with c1:
-            st.markdown(f'<div class="soft-white-card"><b>Tổng lượt quét</b><h2 style="color:#A31D18;margin:4px 0;">{total}</h2><span>Mẫu đã kiểm tra</span></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="soft-white-card"><b>Tổng lượt quét</b><h2 style="color:#A31D18;margin:4px 0;">{total}</h2><span>{total_fruits_scanned} quả trong {total} ảnh</span></div>', unsafe_allow_html=True)
         with c2:
             st.markdown(f'<div class="soft-white-card"><b>Tỷ lệ đạt tươi</b><h2 style="color:#2E5A27;margin:4px 0;">{fresh_rate}%</h2><span>{fresh_cnt}/{total} mẫu đạt chuẩn</span></div>', unsafe_allow_html=True)
         with c3:
@@ -1088,6 +1557,10 @@ def render_history():
             )
         with f2:
             export_df = pd.DataFrame(history).drop(columns=["thumb"], errors="ignore")
+            if "per_fruit" in export_df.columns:
+                export_df["per_fruit"] = export_df["per_fruit"].apply(format_per_fruit_summary)
+            if "lot_summary" in export_df.columns:
+                export_df["lot_summary"] = export_df["lot_summary"].apply(format_lot_summary)
             csv_data = export_df.to_csv(index=False).encode("utf-8-sig")
             st.download_button(
                 "📥 Xuất file CSV",
@@ -1107,18 +1580,32 @@ def render_history():
         ]
 
         for item in filtered:
-            badge_bg = "#DCE5D5" if item["is_fresh"] else "#FBE2D5"
-            badge_fg = "#2E5A27" if item["is_fresh"] else "#9C3D18"
+            _, _, _, badge_bg, badge_fg = _status_meta(item.get("status", ""))
+            pf_list = item.get("per_fruit") or []
+            pills_html = ""
+            if pf_list:
+                pills = []
+                for pf in pf_list:
+                    _, _, _, p_bg, p_fg = _status_meta(pf.get("status", ""))
+                    pills.append(
+                        f'<span class="history-fruit-pill" style="background:{p_bg}; color:{p_fg};">'
+                        f'Q{_esc(pf.get("fruit_id", "?"))}: {_esc(pf.get("fruit_name", ""))} · '
+                        f'{_esc(pf.get("status", ""))} {_esc(pf.get("freshness_index", 0))}/100'
+                        f'</span>'
+                    )
+                pills_html = f'<div class="history-fruit-pills">{"".join(pills)}</div>'
+
             st.markdown(
                 f'<div class="soft-white-card" style="display:flex; gap:16px; align-items:center;">'
                 f'<img src="data:image/jpeg;base64,{item["thumb"]}" style="width:78px; height:78px; object-fit:cover; border-radius:12px; border:1px solid #E39AA3;" />'
-                f'<div style="flex:1;">'
+                f'<div style="flex:1; min-width:0;">'
                 f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">'
-                f'<b style="font-size:15.5px;">{item["fruit"]} · <span style="background:{badge_bg}; color:{badge_fg}; padding:2px 10px; border-radius:999px; font-size:12.5px;">{item["status"]} (Chỉ số tươi: {item.get("freshness_index", item["confidence"])}/100)</span></b>'
-                f'<span style="font-size:12px; color:#7A494C;">{item["time"]}</span>'
+                f'<b style="font-size:15.5px;">{_esc(item["fruit"])} · <span style="background:{badge_bg}; color:{badge_fg}; padding:2px 10px; border-radius:999px; font-size:12.5px;">{_esc(item["status"])} (Chỉ số tươi: {_esc(item.get("freshness_index", item["confidence"]))}/100)</span></b>'
+                f'<span style="font-size:12px; color:#7A494C;">{_esc(item["time"])}</span>'
                 f'</div>'
-                f'<div style="font-size:13px; margin-top:6px;">Bảo quản: <b>{item["preservation"]}</b> · Vùng nâu: <b>{item.get("brown_ratio", 0)}%</b> · Vùng tối: <b>{item["dark_ratio"]}%</b></div>'
-                f'<div style="font-size:12.5px; color:#5A3335; margin-top:4px;">{item["advice"]}</div>'
+                f'{pills_html}'
+                f'<div style="font-size:13px; margin-top:6px;">Bảo quản: <b>{_esc(item["preservation"])}</b> · Vùng nâu: <b>{_esc(item.get("brown_ratio", 0))}%</b> · Vùng tối: <b>{_esc(item["dark_ratio"])}%</b></div>'
+                f'<div style="font-size:12.5px; color:#5A3335; margin-top:4px;">{_esc(item["advice"])}</div>'
                 f'</div>'
                 f'</div>',
                 unsafe_allow_html=True
@@ -1282,3 +1769,4 @@ elif page == "TÀI KHOẢN":
     render_account()
 elif page == "CÀI ĐẶT":
     render_settings()
+
