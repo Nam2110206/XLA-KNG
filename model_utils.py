@@ -42,7 +42,7 @@ YOLO_CANDIDATES = [
 # Nếu đã đẩy thẳng file vào thư mục models/ thì có thể để trống "".
 MODEL_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/fruit_model_inference.keras"
 LABELS_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/class_names.json"
-YOLO_URL = ""  # Có thể điền link GitHub Releases của file best.pt khi đã train YOLO
+YOLO_URL = "https://github.com/Nam2110206/XLA-KNG/releases/download/v1.0/best.pt"  # Có thể điền link GitHub Releases của file best.pt khi đã train YOLO
 
 # Phương án 1: Tự động tải yolov8n.pt (COCO) khi chưa có model YOLO custom
 AUTO_DOWNLOAD_YOLOV8N = True
