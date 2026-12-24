@@ -53,9 +53,10 @@ DUAL_YOLO_IOU_THR = 0.45            # IoU > 0.45 coi là chồng lấn cùng 1 q
 DUAL_YOLO_OVERRIDE_CONF = 35.0      # Custom >= 35% sẽ loại bỏ box COCO đè lên
 DUAL_YOLO_COCO_ALLOWED = {"apple", "banana", "orange"}
 
-# Ưu tiên loài của YOLO Custom khi lệch với CNN:
-# chỉ áp dụng khi YOLO Custom >= 55% VÀ (CNN < 80% hoặc YOLO tự tin hơn CNN)
-TRUST_CUSTOM_YOLO_SPECIES = True
+# Ưu tiên nhãn Top-1 của CNN (tắt ghi đè loài bởi YOLO Custom).
+# Nếu muốn bật lại ưu tiên YOLO Custom, đổi TRUST_CUSTOM_YOLO_SPECIES = True:
+# khi đó chỉ áp dụng nếu YOLO Custom >= 55% VÀ (CNN < 80% hoặc YOLO tự tin hơn CNN).
+TRUST_CUSTOM_YOLO_SPECIES = False
 TRUST_CUSTOM_YOLO_MIN_CONF = 55.0
 TRUST_CUSTOM_YOLO_CNN_MAX_CONF = 80.0
 
@@ -2209,16 +2210,10 @@ def analyze_fruit_image(
                         ai_fresh_score = (f_tot / tot_fr) * 100.0
                         rotten_prob = (r_tot / tot_fr) * 100.0
             else:
-                if is_cand_custom and TRUST_CUSTOM_YOLO_SPECIES and yolo_conf >= TRUST_CUSTOM_YOLO_MIN_CONF:
-                    conflict_note = (
-                        f"YOLO Custom nhận là {yolo_disp} ({yolo_conf}%) nhưng CNN đoán "
-                        f"{cnn_disp} ({ai['confidence']}%) — giữ nhãn CNN và đặt trạng thái Cần kiểm tra."
-                    )
-                else:
-                    conflict_note = (
-                        f"Lưu ý: YOLO ({'Custom' if is_cand_custom else 'COCO'}) nhận là {yolo_disp} ({yolo_conf}%) "
-                        f"khác với CNN đoán {cnn_disp} ({ai['confidence']}%), nên kiểm tra trực quan thêm."
-                    )
+                conflict_note = (
+                    f"YOLO ({'Custom' if is_cand_custom else 'COCO'}) nhận là {yolo_disp} ({yolo_conf}%) "
+                    f"nhưng CNN Top-1 là {cnn_disp} ({ai['confidence']}%) — ưu tiên nhãn Top-1 của CNN và đặt trạng thái Cần kiểm tra."
+                )
 
         # Phân tích OpenCV cục bộ theo đúng loại quả (sau đối chiếu YOLO – CNN)
         surf = _phan_tich_be_mat_mot_qua(anh_xu_ly, mask_i, fruit_key=fruit_key)
