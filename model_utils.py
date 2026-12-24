@@ -53,9 +53,11 @@ DUAL_YOLO_IOU_THR = 0.45            # IoU > 0.45 coi là chồng lấn cùng 1 q
 DUAL_YOLO_OVERRIDE_CONF = 35.0      # Custom >= 35% sẽ loại bỏ box COCO đè lên
 DUAL_YOLO_COCO_ALLOWED = {"apple", "banana", "orange"}
 
-# Ưu tiên loài của YOLO Custom khi lệch với CNN (chỉ áp dụng khi YOLO Custom >= 55%)
+# Ưu tiên loài của YOLO Custom khi lệch với CNN:
+# chỉ áp dụng khi YOLO Custom >= 55% VÀ (CNN < 80% hoặc YOLO tự tin hơn CNN)
 TRUST_CUSTOM_YOLO_SPECIES = True
 TRUST_CUSTOM_YOLO_MIN_CONF = 55.0
+TRUST_CUSTOM_YOLO_CNN_MAX_CONF = 80.0
 
 # Link tải trực tiếp từ GitHub Releases (repo Public).
 # Nếu đã đẩy thẳng file vào thư mục models/ thì có thể để trống "".
@@ -2172,7 +2174,13 @@ def analyze_fruit_image(
         if yolo_cnn_conflict:
             yolo_disp = FRUIT_DISPLAY_MAP.get(yolo_fruit, cand["yolo_label"])
             cnn_disp = FRUIT_DISPLAY_MAP.get(cnn_fruit_key, ai["raw_label"])
-            if is_cand_custom and TRUST_CUSTOM_YOLO_SPECIES and yolo_conf >= TRUST_CUSTOM_YOLO_MIN_CONF:
+            cnn_conf = float(ai["confidence"])
+            if (
+                is_cand_custom
+                and TRUST_CUSTOM_YOLO_SPECIES
+                and yolo_conf >= TRUST_CUSTOM_YOLO_MIN_CONF
+                and (cnn_conf < TRUST_CUSTOM_YOLO_CNN_MAX_CONF or yolo_conf > cnn_conf)
+            ):
                 fruit_key = yolo_fruit
                 display_raw_label = f"{cand['yolo_label']} (CNN: {ai['raw_label']})"
                 conflict_note = (
@@ -2201,12 +2209,18 @@ def analyze_fruit_image(
                         ai_fresh_score = (f_tot / tot_fr) * 100.0
                         rotten_prob = (r_tot / tot_fr) * 100.0
             else:
-                conflict_note = (
-                    f"Lưu ý: YOLO ({'Custom' if is_cand_custom else 'COCO'}) nhận là {yolo_disp} ({yolo_conf}%) "
-                    f"khác với CNN đoán {cnn_disp} ({ai['confidence']}%), nên kiểm tra trực quan thêm."
-                )
+                if is_cand_custom and TRUST_CUSTOM_YOLO_SPECIES and yolo_conf >= TRUST_CUSTOM_YOLO_MIN_CONF:
+                    conflict_note = (
+                        f"YOLO Custom nhận là {yolo_disp} ({yolo_conf}%) nhưng CNN đoán "
+                        f"{cnn_disp} ({ai['confidence']}%) — giữ nhãn CNN và đặt trạng thái Cần kiểm tra."
+                    )
+                else:
+                    conflict_note = (
+                        f"Lưu ý: YOLO ({'Custom' if is_cand_custom else 'COCO'}) nhận là {yolo_disp} ({yolo_conf}%) "
+                        f"khác với CNN đoán {cnn_disp} ({ai['confidence']}%), nên kiểm tra trực quan thêm."
+                    )
 
-        # Phân tích OpenCV cục bộ theo đúng loại quả (đã ưu tiên Custom nếu có)
+        # Phân tích OpenCV cục bộ theo đúng loại quả (sau đối chiếu YOLO – CNN)
         surf = _phan_tich_be_mat_mot_qua(anh_xu_ly, mask_i, fruit_key=fruit_key)
         rx1, ry1, rx2, ry2 = surf["roi_box"]
 
@@ -2530,3 +2544,4 @@ def analyze_fruit_image(
         "yolo_coco_status": yolo_coco_status,
         "visual_analysis": Image.fromarray(visual_analysis),
     }
+
